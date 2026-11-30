@@ -84,6 +84,7 @@ fun BookDetailPane(
     isSearchingMetadata: Boolean,
     metadataCandidates: List<MetadataCandidate>,
     onClose: (() -> Unit)?,
+    onOpenInReader: (String) -> Unit,
     onOpenInEditor: (String) -> Unit,
     onSaveMetadata: (BookItem) -> Unit,
     onFetchMetadata: (BookItem) -> Unit,
@@ -276,6 +277,20 @@ fun BookDetailPane(
                             containerColor = MaterialTheme.colorScheme.surfaceContainer
                         )
                     }
+                    if (book.readingProgress > 0.0) {
+                        val pct = (book.readingProgress * 100).toInt().coerceIn(1, 100)
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = "Reading progress · $pct%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            androidx.compose.material3.LinearProgressIndicator(
+                                progress = { book.readingProgress.toFloat().coerceIn(0f, 1f) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
                 }
             }
 
@@ -335,12 +350,25 @@ fun BookDetailPane(
                 }
             }
 
-            // Primary studio actions
+            // Primary Reader & Studio actions
+            if (book.hasLocalFile) {
+                Button(
+                    onClick = { onOpenInReader(book.id) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("open_epub_reader_button")
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(8.dp))
+                    Text(if (book.readingProgress > 0.0) "Continue Reading" else "Read Book")
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Button(
+                FilledTonalButton(
                     onClick = { onOpenInEditor(book.id) },
                     enabled = book.hasLocalFile,
                     modifier = Modifier

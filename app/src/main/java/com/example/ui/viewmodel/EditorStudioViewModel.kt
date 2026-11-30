@@ -19,6 +19,9 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -53,10 +56,13 @@ data class EditorStudioUiState(
     val diagnostics: List<BookDiagnostic> = emptyList(),
     val isLoading: Boolean = true,
     val isSaving: Boolean = false,
+    val isCheckingBook: Boolean = false,
     val previewRevision: Int = 0,
     val statusMessage: String? = null,
     val showUnsavedExitDialog: Boolean = false,
-    val showSaveAsDialog: Boolean = false
+    val showSaveAsDialog: Boolean = false,
+    val showReplaceInlineTocDialog: Boolean = false,
+    val pendingDeleteFile: EpubArchiveFile? = null
 ) {
     val hasUnsavedChanges: Boolean
         get() = dirtyFiles.isNotEmpty()
@@ -77,6 +83,8 @@ class EditorStudioViewModel(
 
     private val fileBuffers = mutableMapOf<String, String>()
     private var loadedBookItem: BookItem? = null
+    private val checkAndFixMutex = Mutex()
+    private var checkBookJob: Job? = null
 
     fun openBook(bookId: String) {
         if (_uiState.value.bookId == bookId && !_uiState.value.isLoading && _uiState.value.workspacePath.isNotEmpty()) {
@@ -413,6 +421,31 @@ class EditorStudioViewModel(
         }
     }
 
+    fun revokeCoverRole() {
+        val state = _uiState.value
+        val workspace = File(state.workspacePath)
+        if (!workspace.exists()) return
+        viewModelScope.launch {
+            flushAllBuffersToWorkspace()
+            repository.editorService.revokeCover(
+                workspaceDir = workspace,
+                opfRelativePath = state.opfRelativePath,
+                bookId = state.bookId
+            )
+            loadedBookItem?.let { book ->
+                val updated = book.copy(localCoverPath = null, updatedAtMillis = System.currentTimeMillis())
+                loadedBookItem = updated
+                repository.saveBook(updated)
+            }
+            refreshFileListAndOpfBuffer(
+                workspace = workspace,
+                opfRel = state.opfRelativePath,
+                dirtyAdditions = setOf(state.opfRelativePath),
+                message = "Revoked active cover role from content.opf."
+            )
+        }
+    }
+
     fun setFileAsToc(fileInfo: EpubArchiveFile) {
         val state = _uiState.value
         val workspace = File(state.workspacePath)
@@ -434,6 +467,91 @@ class EditorStudioViewModel(
         }
     }
 
+    fun revokeTocRole(fileInfo: EpubArchiveFile) {
+        val state = _uiState.value
+        val workspace = File(state.workspacePath)
+        if (!workspace.exists()) return
+        viewModelScope.launch {
+            flushAllBuffersToWorkspace()
+            val ok = repository.editorService.revokeTableOfContents(
+                workspaceDir = workspace,
+                opfRelativePath = state.opfRelativePath,
+                targetRelativePath = fileInfo.relativePath
+            )
+            refreshFileListAndOpfBuffer(
+                workspace = workspace,
+                opfRel = state.opfRelativePath,
+                dirtyAdditions = if (ok) setOf(state.opfRelativePath) else emptySet(),
+                message = if (ok) "Revoked Table of Contents role from '${fileInfo.displayName}'."
+                else "Could not revoke Table of Contents role."
+            )
+        }
+    }
+
+    fun requestDeleteFile(fileInfo: EpubArchiveFile) {
+        if (fileInfo.relativePath.equals(_uiState.value.opfRelativePath, ignoreCase = true)) {
+            _uiState.update { it.copy(statusMessage = "The package metadata (.opf) file cannot be deleted.") }
+            return
+        }
+        _uiState.update { it.copy(pendingDeleteFile = fileInfo) }
+    }
+
+    fun dismissDeleteFileDialog() {
+        _uiState.update { it.copy(pendingDeleteFile = null) }
+    }
+
+    fun confirmDeleteFile() {
+        val state = _uiState.value
+        val target = state.pendingDeleteFile ?: return
+        val workspace = File(state.workspacePath)
+        if (!workspace.exists()) return
+        _uiState.update { it.copy(pendingDeleteFile = null) }
+
+        viewModelScope.launch {
+            flushAllBuffersToWorkspace()
+            val res = repository.editorService.deleteArchiveFile(
+                workspaceDir = workspace,
+                opfRelativePath = state.opfRelativePath,
+                targetRelativePath = target.relativePath,
+                bookId = state.bookId
+            )
+            res.fold(
+                onSuccess = {
+                    fileBuffers.remove(target.relativePath)
+                    fileBuffers.remove(state.opfRelativePath)
+                    val refreshedFiles = repository.editorService.listArchiveFiles(workspace, state.opfRelativePath)
+                    val nextActive = if (state.activeFile?.relativePath == target.relativePath) {
+                        refreshedFiles.firstOrNull { it.group == EpubFileGroup.TEXT }
+                            ?: refreshedFiles.firstOrNull { it.isEditableText }
+                            ?: refreshedFiles.firstOrNull()
+                    } else {
+                        refreshedFiles.firstOrNull { it.relativePath == state.activeFile?.relativePath }
+                            ?: state.activeFile
+                    }
+                    val nextContent = if (nextActive != null && nextActive.isEditableText) {
+                        loadTextForFile(workspace, nextActive)
+                    } else ""
+
+                    _uiState.update {
+                        it.copy(
+                            files = refreshedFiles,
+                            activeFile = nextActive,
+                            activeContent = nextContent,
+                            dirtyFiles = (it.dirtyFiles - target.relativePath) + state.opfRelativePath,
+                            previewRevision = it.previewRevision + 1,
+                            statusMessage = "Deleted '${target.displayName}' from EPUB archive."
+                        )
+                    }
+                },
+                onFailure = { e ->
+                    _uiState.update {
+                        it.copy(statusMessage = e.localizedMessage ?: "Delete failed.")
+                    }
+                }
+            )
+        }
+    }
+
     fun applyActiveCssToAllChapters() {
         val state = _uiState.value
         val active = state.activeFile ?: return
@@ -446,7 +564,6 @@ class EditorStudioViewModel(
                 opfRelativePath = state.opfRelativePath,
                 cssRelativePath = active.relativePath
             )
-            // Clear cached XHTML buffers so reloaded files show injected <link>
             val refreshedFiles = repository.editorService.listArchiveFiles(workspace, state.opfRelativePath)
             refreshedFiles.filter { it.group == EpubFileGroup.TEXT }.forEach {
                 fileBuffers.remove(it.relativePath)
@@ -462,11 +579,13 @@ class EditorStudioViewModel(
         }
     }
 
-    fun insertInlineTocAtCursor() {
+    fun insertInlineTocAtCursor(forceReplaceExisting: Boolean = false) {
         val state = _uiState.value
         val active = state.activeFile ?: return
         if (active.group != EpubFileGroup.TEXT && active.group != EpubFileGroup.NAVIGATION) return
         val workspace = File(state.workspacePath)
+        _uiState.update { it.copy(showReplaceInlineTocDialog = false) }
+
         viewModelScope.launch {
             flushAllBuffersToWorkspace()
             val tocHtml = repository.editorService.buildInlineTocHtml(
@@ -474,29 +593,69 @@ class EditorStudioViewModel(
                 opfRelativePath = state.opfRelativePath,
                 currentChapterRel = active.relativePath
             )
-            insertSnippetAtCursor("\n$tocHtml\n")
+            val latestState = _uiState.value
+            val result = repository.editorService.insertOrReplaceInlineToc(
+                xhtmlContent = latestState.activeContent,
+                cursorOffset = latestState.cursorOffset,
+                tocHtml = tocHtml,
+                replaceExisting = forceReplaceExisting
+            )
+            if (result.alreadyExists) {
+                _uiState.update {
+                    it.copy(
+                        showReplaceInlineTocDialog = true,
+                        statusMessage = "An inline Table of Contents already exists in '${active.displayName}'."
+                    )
+                }
+                return@launch
+            }
+
+            onCodeEdited(result.updatedContent, result.newCursorOffset)
             _uiState.update {
                 it.copy(
                     previewRevision = it.previewRevision + 1,
-                    statusMessage = "Inserted <nav class=\"inline-toc\"> at cursor."
+                    statusMessage = if (forceReplaceExisting) {
+                        "Updated existing <nav class=\"inline-toc\"> in '${active.displayName}'."
+                    } else {
+                        "Inserted <nav class=\"inline-toc\"> cleanly inside <body> of '${active.displayName}'."
+                    }
                 )
             }
         }
+    }
+
+    fun dismissReplaceInlineTocDialog() {
+        _uiState.update { it.copy(showReplaceInlineTocDialog = false) }
     }
 
     fun runCheckBook() {
         val state = _uiState.value
         val workspace = File(state.workspacePath)
         if (!workspace.exists()) return
-        viewModelScope.launch {
-            flushAllBuffersToWorkspace()
-            val results = repository.editorService.checkBook(workspace, state.opfRelativePath)
-            _uiState.update {
-                it.copy(
-                    diagnostics = results,
-                    statusMessage = if (results.isEmpty()) "Check Book passed with zero issues."
-                    else "Check Book found ${results.size} item(s)."
-                )
+        checkBookJob?.cancel()
+        checkBookJob = viewModelScope.launch {
+            checkAndFixMutex.withLock {
+                _uiState.update { it.copy(isCheckingBook = true) }
+                try {
+                    flushAllBuffersToWorkspace()
+                    val results = repository.editorService.checkBook(workspace, _uiState.value.opfRelativePath)
+                    _uiState.update {
+                        it.copy(
+                            isCheckingBook = false,
+                            diagnostics = results,
+                            statusMessage = if (results.isEmpty()) "Check Book passed with zero issues."
+                            else "Check Book found ${results.size} item(s)."
+                        )
+                    }
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    _uiState.update {
+                        it.copy(
+                            isCheckingBook = false,
+                            statusMessage = "Check Book error: ${e.localizedMessage}"
+                        )
+                    }
+                }
             }
         }
     }
@@ -506,26 +665,49 @@ class EditorStudioViewModel(
         val workspace = File(state.workspacePath)
         if (!workspace.exists()) return
         viewModelScope.launch {
-            flushAllBuffersToWorkspace()
-            val ok = repository.editorService.applyQuickFix(workspace, state.opfRelativePath, diagnostic)
-            if (ok) {
-                fileBuffers.remove(diagnostic.relativePath)
-                fileBuffers.remove(state.opfRelativePath)
-                val active = state.activeFile
-                val refreshedContent = if (active != null && (active.relativePath == diagnostic.relativePath || active.relativePath == state.opfRelativePath)) {
-                    loadTextForFile(workspace, active)
-                } else state.activeContent
-                val files = repository.editorService.listArchiveFiles(workspace, state.opfRelativePath)
-                _uiState.update {
-                    it.copy(
-                        files = files,
-                        activeContent = refreshedContent,
-                        dirtyFiles = it.dirtyFiles + diagnostic.relativePath,
-                        previewRevision = it.previewRevision + 1,
-                        statusMessage = "Applied Quick Fix: ${diagnostic.title}"
-                    )
+            checkAndFixMutex.withLock {
+                _uiState.update { it.copy(isCheckingBook = true) }
+                try {
+                    flushAllBuffersToWorkspace()
+                    val opfRel = _uiState.value.opfRelativePath
+                    val ok = repository.editorService.applyQuickFix(workspace, opfRel, diagnostic)
+                    if (ok) {
+                        fileBuffers.remove(diagnostic.relativePath)
+                        fileBuffers.remove(opfRel)
+                        val active = _uiState.value.activeFile
+                        val refreshedContent = if (active != null && (active.relativePath == diagnostic.relativePath || active.relativePath == opfRel)) {
+                            loadTextForFile(workspace, active)
+                        } else _uiState.value.activeContent
+                        val files = repository.editorService.listArchiveFiles(workspace, opfRel)
+                        val results = repository.editorService.checkBook(workspace, opfRel)
+                        _uiState.update {
+                            it.copy(
+                                isCheckingBook = false,
+                                files = files,
+                                activeContent = refreshedContent,
+                                dirtyFiles = it.dirtyFiles + diagnostic.relativePath,
+                                diagnostics = results,
+                                previewRevision = it.previewRevision + 1,
+                                statusMessage = "Applied Quick Fix: ${diagnostic.title}"
+                            )
+                        }
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isCheckingBook = false,
+                                statusMessage = "Quick Fix was already applied or not needed."
+                            )
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    _uiState.update {
+                        it.copy(
+                            isCheckingBook = false,
+                            statusMessage = "Quick Fix failed: ${e.localizedMessage}"
+                        )
+                    }
                 }
-                runCheckBook()
             }
         }
     }

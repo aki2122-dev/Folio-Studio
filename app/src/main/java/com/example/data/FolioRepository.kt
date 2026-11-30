@@ -288,8 +288,8 @@ class FolioRepository(
                 title = existing?.title?.takeIf { targetBookId != null && it.isNotBlank() } ?: parsed.title,
                 authors = existing?.authorsCsv?.split("|")?.filter { it.isNotBlank() }
                     ?.takeIf { targetBookId != null && it.isNotEmpty() } ?: parsed.authors,
-                series = existing?.series.orEmpty(),
-                seriesIndex = existing?.seriesIndex,
+                series = existing?.series?.ifBlank { parsed.series } ?: parsed.series,
+                seriesIndex = existing?.seriesIndex ?: parsed.seriesIndex,
                 isbn = existing?.isbn?.ifBlank { parsed.isbn } ?: parsed.isbn,
                 publisher = existing?.publisher?.ifBlank { parsed.publisher } ?: parsed.publisher,
                 language = parsed.language,

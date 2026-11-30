@@ -36,6 +36,8 @@ data class ParsedEpubMetadata(
     val isbn: String,
     val description: String,
     val tags: List<String>,
+    val series: String = "",
+    val seriesIndex: Double? = null,
     val opfRelativePath: String,
     val coverRelativePath: String?,
     val chapterCount: Int,
@@ -234,7 +236,7 @@ class EpubEngine(private val context: Context) {
                         ) {
                             val fullPath = parser.getAttributeValue(null, "full-path")
                             if (!fullPath.isNullOrBlank()) {
-                                return fullPath.trimStart('/')
+                                return decodeUriPath(fullPath).trimStart('/')
                             }
                         }
                         event = parser.next()
@@ -256,7 +258,8 @@ class EpubEngine(private val context: Context) {
     }
 
     /**
-     * Parses OPF metadata, spine chapter count, approximate word count, and cover path safely (XXE-disabled).
+     * Parses OPF metadata, series, spine chapter count, approximate word count, and cover path safely.
+     * Uses DOM parsing first and falls back to XmlPullParser if DOM encounters malformed DTD/entities.
      */
     suspend fun inspectWorkspace(workspaceDir: File): ParsedEpubMetadata =
         withContext(Dispatchers.IO) {
@@ -270,15 +273,22 @@ class EpubEngine(private val context: Context) {
             var language = "en"
             var isbn = ""
             var description = ""
+            var series = ""
+            var seriesIndex: Double? = null
             val tags = mutableListOf<String>()
             var coverMetaId: String? = null
             var coverHref: String? = null
+            var guideCoverHref: String? = null
             val manifestHrefById = mutableMapOf<String, String>()
+            val manifestMediaTypeById = mutableMapOf<String, String>()
             val spineIds = mutableListOf<String>()
+            val collectionRefines = mutableMapOf<String, String>()
 
+            var domParsed = false
             if (opfFile.exists()) {
                 val doc = parseXmlSafely(opfFile)
                 if (doc != null) {
+                    domParsed = true
                     val allElements = doc.getElementsByTagName("*")
                     for (i in 0 until allElements.length) {
                         val el = allElements.item(i) as? org.w3c.dom.Element ?: continue
@@ -293,32 +303,162 @@ class EpubEngine(private val context: Context) {
                             "subject" -> if (text.isNotBlank()) tags += text
                             "identifier" -> {
                                 val scheme = el.getAttribute("opf:scheme")
+                                    .ifBlank { el.getAttributeNS("http://www.idpf.org/2007/opf", "scheme") }
                                     .ifBlank { el.getAttribute("scheme") }
                                 if (scheme.equals("ISBN", ignoreCase = true) ||
+                                    text.startsWith("urn:isbn:", ignoreCase = true) ||
                                     text.replace("-", "").length in listOf(10, 13)
                                 ) {
-                                    isbn = text.removePrefix("urn:isbn:")
+                                    isbn = text.removePrefix("urn:isbn:").removePrefix("URN:ISBN:")
                                 }
                             }
                             "meta" -> {
-                                if (el.getAttribute("name").equals("cover", ignoreCase = true)) {
-                                    coverMetaId = el.getAttribute("content").ifBlank { null }
+                                val metaName = el.getAttribute("name")
+                                val metaContent = el.getAttribute("content")
+                                val prop = el.getAttribute("property")
+                                val idAttr = el.getAttribute("id")
+                                when {
+                                    metaName.equals("cover", ignoreCase = true) -> {
+                                        if (metaContent.isNotBlank()) coverMetaId = metaContent
+                                    }
+                                    metaName.equals("calibre:series", ignoreCase = true) -> {
+                                        if (metaContent.isNotBlank()) series = metaContent
+                                    }
+                                    metaName.equals("calibre:series_index", ignoreCase = true) -> {
+                                        seriesIndex = metaContent.toDoubleOrNull()
+                                    }
+                                    prop.equals("belongs-to-collection", ignoreCase = true) -> {
+                                        if (text.isNotBlank() && series.isBlank()) {
+                                            series = text
+                                            if (idAttr.isNotBlank()) collectionRefines["#$idAttr"] = text
+                                        }
+                                    }
+                                    prop.equals("group-position", ignoreCase = true) -> {
+                                        val refines = el.getAttribute("refines")
+                                        if (collectionRefines.containsKey(refines) || seriesIndex == null) {
+                                            seriesIndex = text.toDoubleOrNull() ?: seriesIndex
+                                        }
+                                    }
                                 }
                             }
                             "item" -> {
                                 val id = el.getAttribute("id")
-                                val href = el.getAttribute("href")
+                                val rawHref = el.getAttribute("href")
+                                val mediaType = el.getAttribute("media-type")
                                 val props = el.getAttribute("properties")
-                                if (id.isNotBlank() && href.isNotBlank()) {
-                                    manifestHrefById[id] = href
-                                    if (props.split(" ").any { it == "cover-image" }) {
-                                        coverHref = href
+                                if (id.isNotBlank() && rawHref.isNotBlank()) {
+                                    val decodedHref = decodeUriPath(rawHref)
+                                    manifestHrefById[id] = decodedHref
+                                    manifestMediaTypeById[id] = mediaType
+                                    if (props.split(Regex("\\s+")).any { it == "cover-image" }) {
+                                        coverHref = decodedHref
                                     }
                                 }
                             }
                             "itemref" -> {
                                 val idref = el.getAttribute("idref")
                                 if (idref.isNotBlank()) spineIds += idref
+                            }
+                            "reference" -> {
+                                val refType = el.getAttribute("type")
+                                val rawHref = el.getAttribute("href")
+                                if (refType.equals("cover", ignoreCase = true) && rawHref.isNotBlank()) {
+                                    guideCoverHref = decodeUriPath(rawHref)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Fallback PullParser pass if DOM parser failed or returned empty manifest/title
+                if (!domParsed || (title == "Untitled Book" && manifestHrefById.isEmpty())) {
+                    runCatching {
+                        FileInputStream(opfFile).use { stream ->
+                            val parser = Xml.newPullParser()
+                            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+                            parser.setInput(stream, null)
+                            var event = parser.eventType
+                            while (event != XmlPullParser.END_DOCUMENT) {
+                                if (event == XmlPullParser.START_TAG) {
+                                    val tag = parser.name.substringAfter(':').lowercase()
+                                    when (tag) {
+                                        "title" -> {
+                                            val t = runCatching { parser.nextText().trim() }.getOrDefault("")
+                                            if (t.isNotBlank() && title == "Untitled Book") title = t
+                                        }
+                                        "creator" -> {
+                                            val t = runCatching { parser.nextText().trim() }.getOrDefault("")
+                                            if (t.isNotBlank()) authors += t
+                                        }
+                                        "publisher" -> {
+                                            val t = runCatching { parser.nextText().trim() }.getOrDefault("")
+                                            if (t.isNotBlank() && publisher.isBlank()) publisher = t
+                                        }
+                                        "language" -> {
+                                            val t = runCatching { parser.nextText().trim() }.getOrDefault("")
+                                            if (t.isNotBlank()) language = t
+                                        }
+                                        "description" -> {
+                                            val t = runCatching { parser.nextText().trim() }.getOrDefault("")
+                                            if (t.isNotBlank() && description.isBlank()) description = t
+                                        }
+                                        "subject" -> {
+                                            val t = runCatching { parser.nextText().trim() }.getOrDefault("")
+                                            if (t.isNotBlank()) tags += t
+                                        }
+                                        "identifier" -> {
+                                            val scheme = parser.getAttributeValue(null, "opf:scheme")
+                                                ?: parser.getAttributeValue(null, "scheme").orEmpty()
+                                            val t = runCatching { parser.nextText().trim() }.getOrDefault("")
+                                            if (scheme.equals("ISBN", ignoreCase = true) ||
+                                                t.startsWith("urn:isbn:", ignoreCase = true) ||
+                                                t.replace("-", "").length in listOf(10, 13)
+                                            ) {
+                                                isbn = t.removePrefix("urn:isbn:").removePrefix("URN:ISBN:")
+                                            }
+                                        }
+                                        "meta" -> {
+                                            val metaName = parser.getAttributeValue(null, "name").orEmpty()
+                                            val metaContent = parser.getAttributeValue(null, "content").orEmpty()
+                                            val prop = parser.getAttributeValue(null, "property").orEmpty()
+                                            when {
+                                                metaName.equals("cover", ignoreCase = true) && metaContent.isNotBlank() ->
+                                                    coverMetaId = metaContent
+                                                metaName.equals("calibre:series", ignoreCase = true) && metaContent.isNotBlank() ->
+                                                    series = metaContent
+                                                metaName.equals("calibre:series_index", ignoreCase = true) ->
+                                                    seriesIndex = metaContent.toDoubleOrNull()
+                                                prop.equals("belongs-to-collection", ignoreCase = true) -> {
+                                                    val t = runCatching { parser.nextText().trim() }.getOrDefault("")
+                                                    if (t.isNotBlank() && series.isBlank()) series = t
+                                                }
+                                                prop.equals("group-position", ignoreCase = true) -> {
+                                                    val t = runCatching { parser.nextText().trim() }.getOrDefault("")
+                                                    seriesIndex = t.toDoubleOrNull() ?: seriesIndex
+                                                }
+                                            }
+                                        }
+                                        "item" -> {
+                                            val id = parser.getAttributeValue(null, "id").orEmpty()
+                                            val rawHref = parser.getAttributeValue(null, "href").orEmpty()
+                                            val mediaType = parser.getAttributeValue(null, "media-type").orEmpty()
+                                            val props = parser.getAttributeValue(null, "properties").orEmpty()
+                                            if (id.isNotBlank() && rawHref.isNotBlank()) {
+                                                val decoded = decodeUriPath(rawHref)
+                                                manifestHrefById[id] = decoded
+                                                manifestMediaTypeById[id] = mediaType
+                                                if (props.split(Regex("\\s+")).any { it == "cover-image" }) {
+                                                    coverHref = decoded
+                                                }
+                                            }
+                                        }
+                                        "itemref" -> {
+                                            val idref = parser.getAttributeValue(null, "idref").orEmpty()
+                                            if (idref.isNotBlank() && idref !in spineIds) spineIds += idref
+                                        }
+                                    }
+                                }
+                                event = parser.next()
                             }
                         }
                     }
@@ -327,6 +467,22 @@ class EpubEngine(private val context: Context) {
 
             if (coverHref == null && coverMetaId != null) {
                 coverHref = manifestHrefById[coverMetaId]
+                    ?: manifestHrefById.entries.firstOrNull { it.key.equals(coverMetaId, ignoreCase = true) }?.value
+            }
+            if (coverHref == null) {
+                // Fallback: look for an image manifest item named cover
+                coverHref = manifestHrefById.entries.firstOrNull { (id, href) ->
+                    val mt = manifestMediaTypeById[id].orEmpty()
+                    mt.startsWith("image/", ignoreCase = true) &&
+                        (id.contains("cover", ignoreCase = true) || href.contains("cover", ignoreCase = true))
+                }?.value
+            }
+            if (coverHref == null && guideCoverHref != null) {
+                // If guide cover is already an image, use directly; if XHTML, ignore
+                val ext = guideCoverHref!!.substringAfterLast('.', "").lowercase()
+                if (ext in setOf("jpg", "jpeg", "png", "webp", "gif")) {
+                    coverHref = guideCoverHref
+                }
             }
             val resolvedCoverRel = coverHref?.let { combineRelativePath(opfDirRel, it) }
 
@@ -353,6 +509,8 @@ class EpubEngine(private val context: Context) {
                 isbn = isbn,
                 description = description,
                 tags = tags.distinct().take(30),
+                series = series,
+                seriesIndex = seriesIndex,
                 opfRelativePath = opfRel,
                 coverRelativePath = resolvedCoverRel,
                 chapterCount = spineIds.size,
@@ -691,8 +849,14 @@ class EpubEngine(private val context: Context) {
             return target
         }
 
+        fun decodeUriPath(raw: String): String {
+            return runCatching {
+                java.net.URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8")
+            }.getOrDefault(raw)
+        }
+
         fun combineRelativePath(baseDir: String, href: String): String {
-            val cleanedHref = href.substringBefore('#').substringBefore('?')
+            val cleanedHref = decodeUriPath(href.substringBefore('#').substringBefore('?'))
             val combined = if (baseDir.isBlank()) cleanedHref else "$baseDir/$cleanedHref"
             val parts = mutableListOf<String>()
             for (seg in combined.split('/')) {

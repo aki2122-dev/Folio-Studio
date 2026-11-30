@@ -3,11 +3,14 @@ package com.example.engine.epub
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Xml
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.xml.sax.ErrorHandler
 import org.xml.sax.InputSource
 import org.xml.sax.SAXParseException
+import org.xmlpull.v1.XmlPullParser
+import org.xmlpull.v1.XmlPullParserException
 import java.io.File
 import java.io.FileOutputStream
 import java.io.StringReader
@@ -31,6 +34,13 @@ data class EpubArchiveFile(
     val isEditableText: Boolean,
     val isCoverImage: Boolean = false,
     val isActiveToc: Boolean = false
+)
+
+data class ReaderChapter(
+    val index: Int,
+    val title: String,
+    val relativePath: String,
+    val wordCount: Int
 )
 
 enum class FindMode(val label: String) {
@@ -81,15 +91,27 @@ data class BookDiagnostic(
     val quickFixPayload: String? = null
 )
 
+data class InlineTocInsertResult(
+    val alreadyExists: Boolean,
+    val updatedContent: String,
+    val newCursorOffset: Int
+)
+
+private data class XmlValidationFailure(
+    val message: String,
+    val lineNumber: Int?,
+    val columnNumber: Int?
+)
+
 /**
- * Calibre-grade EPUB editing operations:
+ * Calibre-grade EPUB editing & reader index operations:
  * - File tree indexing with active cover & ToC markers
  * - External asset injection (fonts, images, CSS, chapters) with auto content.opf registration
- * - Set as Cover (EPUB 2 + EPUB 3) & Set as Table of Contents
+ * - Set / Revoke Cover (EPUB 2 + EPUB 3) & Set / Revoke Table of Contents & Delete File
  * - Apply CSS to All Spine Chapters (duplicate-safe)
- * - Insert Inline ToC at cursor position
+ * - Body-safe Inline ToC insertion with duplicate detection & replace support
  * - Multi-scope Find & Replace (Normal, Whole Word, Regex) with Undo snapshots
- * - Check Book validator (XML line/column errors, OPF integrity, broken href/src, missing alt, unused CSS)
+ * - Linear-time Check Book validator (strict XmlPullParser + DOM line/column errors, OPF integrity, broken href/src, missing alt, unused CSS)
  */
 class EpubEditorService(
     private val context: Context,
@@ -120,7 +142,7 @@ class EpubEditorService(
                 val ext = file.extension.lowercase()
                 val group = when {
                     rel.equals(opfRelativePath, ignoreCase = true) || ext == "opf" -> EpubFileGroup.METADATA
-                    ext == "ncx" || rel == activeTocRel || file.name.lowercase().startsWith("nav.") -> EpubFileGroup.NAVIGATION
+                    ext == "ncx" || (activeTocRel != null && rel.equals(activeTocRel, ignoreCase = true)) || file.name.lowercase().startsWith("nav.") -> EpubFileGroup.NAVIGATION
                     ext in setOf("xhtml", "html", "htm", "xml") -> EpubFileGroup.TEXT
                     ext == "css" -> EpubFileGroup.STYLES
                     ext in setOf("ttf", "otf", "woff", "woff2") -> EpubFileGroup.FONTS
@@ -147,22 +169,107 @@ class EpubEditorService(
             .toList()
     }
 
-    private fun resolveActiveTocRelativePath(opfContent: String, opfDirRel: String): String? {
-        val navMatch = Regex("""<item\b[^>]*properties\s*=\s*"[^"]*\bnav\b[^"]*"[^>]*>""")
-            .find(opfContent)
-        if (navMatch != null) {
-            val href = Regex("""href\s*=\s*"([^"]+)"""").find(navMatch.value)?.groupValues?.get(1)
-            if (!href.isNullOrBlank()) return EpubEngine.combineRelativePath(opfDirRel, href)
+    /**
+     * Extracts ordered spine chapters with human-readable titles for the EPUB Reader.
+     */
+    suspend fun extractChapterList(
+        workspaceDir: File,
+        opfRelativePath: String
+    ): List<ReaderChapter> = withContext(Dispatchers.IO) {
+        val spinePaths = getSpineChapterPaths(workspaceDir, opfRelativePath)
+        val navTitles = parseNavTitleMap(workspaceDir, opfRelativePath)
+        val headingRegex = Regex("""<h[1-3]\b[^>]*>(.*?)</h[1-3]>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val titleTagRegex = Regex("""<title\b[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+
+        spinePaths.mapIndexedNotNull { idx, rel ->
+            val f = runCatching { EpubEngine.safeResolve(workspaceDir, rel) }.getOrNull()
+            if (f == null || !f.exists()) return@mapIndexedNotNull null
+            val text = f.readText(Charsets.UTF_8)
+            val fromNav = navTitles[rel]
+            val fromHeading = headingRegex.find(text)?.groupValues?.get(1)
+                ?.replace(Regex("<[^>]+>"), "")?.replace(Regex("\\s+"), " ")?.trim()
+                ?.takeIf { it.isNotBlank() }
+            val fromTitle = titleTagRegex.find(text)?.groupValues?.get(1)
+                ?.replace(Regex("<[^>]+>"), "")?.replace(Regex("\\s+"), " ")?.trim()
+                ?.takeIf { it.isNotBlank() && !it.equals("Unknown", true) }
+            val fallbackName = f.nameWithoutExtension.replace('_', ' ').replace('-', ' ')
+                .replaceFirstChar { if (it.isLowerCase()) it.titlecase() else it.toString() }
+
+            val words = text.replace(Regex("<[^>]+>"), " ").trim()
+                .split(Regex("\\s+")).count { it.isNotBlank() }
+
+            ReaderChapter(
+                index = idx,
+                title = fromNav ?: fromHeading ?: fromTitle ?: fallbackName,
+                relativePath = rel,
+                wordCount = words
+            )
         }
-        val spineTocId = Regex("""<spine\b[^>]*toc\s*=\s*"([^"]+)"""")
+    }
+
+    private fun parseNavTitleMap(workspaceDir: File, opfRelativePath: String): Map<String, String> {
+        val opfFile = EpubEngine.safeResolve(workspaceDir, opfRelativePath)
+        if (!opfFile.exists()) return emptyMap()
+        val opfDirRel = opfRelativePath.substringBeforeLast('/', "")
+        val activeToc = resolveActiveTocRelativePath(opfFile.readText(Charsets.UTF_8), opfDirRel)
+            ?: return emptyMap()
+        val tocFile = runCatching { EpubEngine.safeResolve(workspaceDir, activeToc) }.getOrNull()
+            ?: return emptyMap()
+        if (!tocFile.exists()) return emptyMap()
+
+        val tocDirRel = activeToc.substringBeforeLast('/', "")
+        val tocText = tocFile.readText(Charsets.UTF_8)
+        val result = mutableMapOf<String, String>()
+
+        if (activeToc.endsWith(".ncx", ignoreCase = true)) {
+            val navPointRegex = Regex(
+                """<navLabel>\s*<text>(.*?)</text>\s*</navLabel>\s*<content\b[^>]*src\s*=\s*["']([^"']+)["']""",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+            )
+            for (m in navPointRegex.findAll(tocText)) {
+                val label = m.groupValues[1].replace(Regex("<[^>]+>"), "").trim()
+                val resolved = EpubEngine.combineRelativePath(tocDirRel, m.groupValues[2])
+                if (label.isNotBlank() && !result.containsKey(resolved)) {
+                    result[resolved] = label
+                }
+            }
+        } else {
+            val linkRegex = Regex(
+                """<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>(.*?)</a>""",
+                setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+            )
+            for (m in linkRegex.findAll(tocText)) {
+                val href = m.groupValues[1]
+                val label = m.groupValues[2].replace(Regex("<[^>]+>"), "").replace(Regex("\\s+"), " ").trim()
+                val resolved = EpubEngine.combineRelativePath(tocDirRel, href)
+                if (label.isNotBlank() && !result.containsKey(resolved)) {
+                    result[resolved] = label
+                }
+            }
+        }
+        return result
+    }
+
+    private fun resolveActiveTocRelativePath(opfContent: String, opfDirRel: String): String? {
+        val itemTags = Regex("""<item\b[^>]*>""", RegexOption.IGNORE_CASE).findAll(opfContent)
+        for (m in itemTags) {
+            val tag = m.value
+            val props = extractAttr(tag, "properties").orEmpty()
+            if (props.split(Regex("\\s+")).any { it == "nav" }) {
+                val href = extractAttr(tag, "href")
+                if (!href.isNullOrBlank()) return EpubEngine.combineRelativePath(opfDirRel, href)
+            }
+        }
+        val spineTocId = Regex("""<spine\b[^>]*\btoc\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
             .find(opfContent)?.groupValues?.get(1)
         if (!spineTocId.isNullOrBlank()) {
-            val itemMatch = Regex("""<item\b[^>]*id\s*=\s*"${Regex.escape(spineTocId)}"[^>]*>""")
-                .find(opfContent)
-            val href = itemMatch?.let {
-                Regex("""href\s*=\s*"([^"]+)"""").find(it.value)?.groupValues?.get(1)
+            for (m in Regex("""<item\b[^>]*>""", RegexOption.IGNORE_CASE).findAll(opfContent)) {
+                val tag = m.value
+                if (extractAttr(tag, "id") == spineTocId) {
+                    val href = extractAttr(tag, "href")
+                    if (!href.isNullOrBlank()) return EpubEngine.combineRelativePath(opfDirRel, href)
+                }
             }
-            if (!href.isNullOrBlank()) return EpubEngine.combineRelativePath(opfDirRel, href)
         }
         return null
     }
@@ -246,21 +353,15 @@ class EpubEditorService(
         var opf = opfFile.readText(Charsets.UTF_8)
         val hrefRel = EpubEngine.computeRelativeHref(opfRelativePath, imageRelativePath)
 
-        // Strip previous cover-image property from any other item
-        opf = opf.replace(Regex("""\s+properties="cover-image""""), "")
+        // Strip previous cover-image property from any item
+        opf = stripTokenFromPropertiesAttr(opf, "cover-image")
 
-        val existingItemRegex = Regex("""<item\b[^>]*href="${Regex.escape(hrefRel)}"[^>]*/>""")
+        val matchedTag = findManifestItemTagByHref(opf, opfRelativePath, imageRelativePath)
         val itemId: String
-        val match = existingItemRegex.find(opf)
-        if (match != null) {
-            val tag = match.value
-            itemId = Regex("""id="([^"]+)"""").find(tag)?.groupValues?.get(1) ?: "cover-image"
-            val updatedTag = if (tag.contains("properties=")) {
-                tag.replace(Regex("""properties="([^"]*)""""), """properties="$1 cover-image"""")
-            } else {
-                tag.replace("/>", """ properties="cover-image"/>""")
-            }
-            opf = opf.replace(tag, updatedTag)
+        if (matchedTag != null) {
+            itemId = extractAttr(matchedTag, "id") ?: "cover-image"
+            val updatedTag = addTokenToItemProperties(matchedTag, "cover-image")
+            opf = opf.replace(matchedTag, updatedTag)
         } else {
             itemId = "cover-image-${UUID.randomUUID().toString().take(4)}"
             val ext = imageRelativePath.substringAfterLast('.', "").lowercase()
@@ -274,8 +375,7 @@ class EpubEditorService(
             opf = opf.replace("</manifest>", "$newItem\n  </manifest>")
         }
 
-        // Update or insert EPUB 2 <meta name="cover" content="..."/>
-        val metaCoverRegex = Regex("""<meta\b[^>]*name="cover"[^>]*/>""")
+        val metaCoverRegex = Regex("""<meta\b[^>]*\bname\s*=\s*["']cover["'][^>]*(?:/>|>.*?</meta>)""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         val newMetaTag = """<meta name="cover" content="$itemId"/>"""
         opf = if (metaCoverRegex.containsMatchIn(opf)) {
             opf.replace(metaCoverRegex, newMetaTag)
@@ -286,6 +386,27 @@ class EpubEditorService(
         opfFile.writeText(opf, Charsets.UTF_8)
         val imageFile = EpubEngine.safeResolve(workspaceDir, imageRelativePath)
         epubEngine.extractDownsampledCover(imageFile, bookId)
+    }
+
+    /**
+     * Revokes the active cover designation from content.opf and removes the cached thumbnail.
+     */
+    suspend fun revokeCover(
+        workspaceDir: File,
+        opfRelativePath: String,
+        bookId: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        val opfFile = EpubEngine.safeResolve(workspaceDir, opfRelativePath)
+        if (!opfFile.exists()) return@withContext false
+        var opf = opfFile.readText(Charsets.UTF_8)
+        opf = stripTokenFromPropertiesAttr(opf, "cover-image")
+        opf = opf.replace(
+            Regex("""[ \t]*<meta\b[^>]*\bname\s*=\s*["']cover["'][^>]*(?:/>|>.*?</meta>)\s*\n?""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+            "\n"
+        )
+        opfFile.writeText(opf, Charsets.UTF_8)
+        epubEngine.getCoverFile(bookId).delete()
+        true
     }
 
     /**
@@ -302,34 +423,29 @@ class EpubEditorService(
         val hrefRel = EpubEngine.computeRelativeHref(opfRelativePath, targetRelativePath)
         val isNcx = targetRelativePath.endsWith(".ncx", ignoreCase = true)
 
-        val itemRegex = Regex("""<item\b[^>]*href="${Regex.escape(hrefRel)}"[^>]*/>""")
-        val match = itemRegex.find(opf)
+        val matchedTag = findManifestItemTagByHref(opf, opfRelativePath, targetRelativePath)
         val itemId: String
 
         if (isNcx) {
-            itemId = match?.let { Regex("""id="([^"]+)"""").find(it.value)?.groupValues?.get(1) } ?: "ncx"
-            if (match == null) {
+            itemId = matchedTag?.let { extractAttr(it, "id") } ?: "ncx"
+            if (matchedTag == null) {
                 opf = opf.replace(
                     "</manifest>",
                     """    <item id="$itemId" href="$hrefRel" media-type="application/x-dtbncx+xml"/>""" + "\n  </manifest>"
                 )
             }
-            opf = if (Regex("""<spine\b[^>]*toc="[^"]*"""").containsMatchIn(opf)) {
-                opf.replace(Regex("""(<spine\b[^>]*toc=")[^"]*(")"""), "$1$itemId$2")
+            opf = if (Regex("""<spine\b[^>]*\btoc\s*=\s*["'][^"']*["']""", RegexOption.IGNORE_CASE).containsMatchIn(opf)) {
+                opf.replace(Regex("""(<spine\b[^>]*\btoc\s*=\s*["'])[^"']*(["'])""", RegexOption.IGNORE_CASE), "$1$itemId$2")
             } else {
-                opf.replace("<spine", """<spine toc="$itemId"""")
+                opf.replaceFirst("<spine", """<spine toc="$itemId"""")
             }
         } else {
-            // Remove previous nav property from other items
-            opf = opf.replace(Regex("""\s+properties="nav""""), "")
-            if (match != null) {
-                val tag = match.value
-                val updatedTag = if (tag.contains("properties=")) {
-                    tag.replace(Regex("""properties="([^"]*)""""), """properties="$1 nav"""")
-                } else {
-                    tag.replace("/>", """ properties="nav"/>""")
-                }
-                opf = opf.replace(tag, updatedTag)
+            opf = stripTokenFromPropertiesAttr(opf, "nav")
+            if (matchedTag != null) {
+                // Refetch matchedTag after stripping nav
+                val currentTag = findManifestItemTagByHref(opf, opfRelativePath, targetRelativePath) ?: matchedTag
+                val updatedTag = addTokenToItemProperties(currentTag, "nav")
+                opf = opf.replace(currentTag, updatedTag)
             } else {
                 itemId = "nav-${UUID.randomUUID().toString().take(4)}"
                 opf = opf.replace(
@@ -341,6 +457,91 @@ class EpubEditorService(
 
         opfFile.writeText(opf, Charsets.UTF_8)
         true
+    }
+
+    /**
+     * Revokes the active Table of Contents designation from the given .xhtml or .ncx item.
+     */
+    suspend fun revokeTableOfContents(
+        workspaceDir: File,
+        opfRelativePath: String,
+        targetRelativePath: String
+    ): Boolean = withContext(Dispatchers.IO) {
+        val opfFile = EpubEngine.safeResolve(workspaceDir, opfRelativePath)
+        if (!opfFile.exists()) return@withContext false
+        var opf = opfFile.readText(Charsets.UTF_8)
+        val isNcx = targetRelativePath.endsWith(".ncx", ignoreCase = true)
+
+        if (isNcx) {
+            val matchedTag = findManifestItemTagByHref(opf, opfRelativePath, targetRelativePath)
+            val id = matchedTag?.let { extractAttr(it, "id") }
+            if (id != null) {
+                opf = opf.replace(Regex("""(<spine\b[^>]*?)\s+\btoc\s*=\s*["']${Regex.escape(id)}["']""", RegexOption.IGNORE_CASE), "$1")
+            } else {
+                opf = opf.replace(Regex("""(<spine\b[^>]*?)\s+\btoc\s*=\s*["'][^"']*["']""", RegexOption.IGNORE_CASE), "$1")
+            }
+        } else {
+            opf = stripTokenFromPropertiesAttr(opf, "nav")
+        }
+
+        opfFile.writeText(opf, Charsets.UTF_8)
+        true
+    }
+
+    /**
+     * Safely deletes an archive file from the unpacked workspace and removes its
+     * <item>, <itemref>, cover/toc references from content.opf.
+     */
+    suspend fun deleteArchiveFile(
+        workspaceDir: File,
+        opfRelativePath: String,
+        targetRelativePath: String,
+        bookId: String
+    ): Result<Boolean> = withContext(Dispatchers.IO) {
+        if (targetRelativePath.equals(opfRelativePath, ignoreCase = true) ||
+            targetRelativePath.equals("META-INF/container.xml", ignoreCase = true) ||
+            targetRelativePath.equals("mimetype", ignoreCase = true)
+        ) {
+            return@withContext Result.failure(IllegalArgumentException("Cannot delete core EPUB package file '$targetRelativePath'."))
+        }
+
+        val targetFile = runCatching { EpubEngine.safeResolve(workspaceDir, targetRelativePath) }.getOrNull()
+            ?: return@withContext Result.failure(SecurityException("Invalid path."))
+
+        val opfFile = EpubEngine.safeResolve(workspaceDir, opfRelativePath)
+        if (opfFile.exists()) {
+            var opf = opfFile.readText(Charsets.UTF_8)
+            val matchedTag = findManifestItemTagByHref(opf, opfRelativePath, targetRelativePath)
+            val itemId = matchedTag?.let { extractAttr(it, "id") }
+
+            if (matchedTag != null) {
+                // Remove self-closing or paired item tag
+                val escapedTag = Regex.escape(matchedTag)
+                opf = opf.replace(Regex("""[ \t]*$escapedTag(?:\s*</item>)?[ \t]*\n?""", RegexOption.IGNORE_CASE), "")
+            }
+
+            if (!itemId.isNullOrBlank()) {
+                opf = opf.replace(
+                    Regex("""[ \t]*<itemref\b[^>]*\bidref\s*=\s*["']${Regex.escape(itemId)}["'][^>]*(?:/>|>.*?</itemref>)[ \t]*\n?""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+                    ""
+                )
+                opf = opf.replace(
+                    Regex("""[ \t]*<meta\b[^>]*\bname\s*=\s*["']cover["'][^>]*\bcontent\s*=\s*["']${Regex.escape(itemId)}["'][^>]*(?:/>|>.*?</meta>)[ \t]*\n?""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)),
+                    ""
+                )
+                opf = opf.replace(
+                    Regex("""(<spine\b[^>]*?)\s+\btoc\s*=\s*["']${Regex.escape(itemId)}["']""", RegexOption.IGNORE_CASE),
+                    "$1"
+                )
+                if (matchedTag != null && extractAttr(matchedTag, "properties")?.contains("cover-image") == true) {
+                    epubEngine.getCoverFile(bookId).delete()
+                }
+            }
+            opfFile.writeText(opf, Charsets.UTF_8)
+        }
+
+        val deleted = if (targetFile.exists()) targetFile.delete() else true
+        Result.success(deleted)
     }
 
     /**
@@ -362,9 +563,8 @@ class EpubEditorService(
             val content = chapterFile.readText(Charsets.UTF_8)
             val relativeCssHref = EpubEngine.computeRelativeHref(chapterRel, cssRelativePath)
 
-            // Skip if already linked (checks exact href or filename match in a stylesheet link)
             val alreadyLinked = Regex(
-                """<link\b[^>]*rel\s*=\s*"stylesheet"[^>]*href\s*=\s*"[^"]*${Regex.escape(relativeCssHref)}"[^>]*>""",
+                """<link\b[^>]*rel\s*=\s*["']stylesheet["'][^>]*href\s*=\s*["'][^"']*${Regex.escape(relativeCssHref)}["'][^>]*>""",
                 RegexOption.IGNORE_CASE
             ).containsMatchIn(content)
             if (alreadyLinked) continue
@@ -390,43 +590,105 @@ class EpubEditorService(
         updatedCount
     }
 
+    fun hasExistingInlineToc(xhtmlContent: String): Boolean {
+        return Regex(
+            """<nav\b[^>]*(?:class\s*=\s*["'][^"']*\binline-toc\b[^"']*["']|role\s*=\s*["']doc-toc["']|epub:type\s*=\s*["']toc["'])""",
+            RegexOption.IGNORE_CASE
+        ).containsMatchIn(xhtmlContent)
+    }
+
     /**
-     * Builds a formatted <nav class="inline-toc"> link list parsed from spine chapter headings
-     * ready to drop at the active cursor position.
+     * Inserts or replaces a <nav class="inline-toc"> block safely inside <body>.
+     * Never corrupts the XML prolog, <!DOCTYPE>, or <head> even if cursorOffset is 0.
+     */
+    fun insertOrReplaceInlineToc(
+        xhtmlContent: String,
+        cursorOffset: Int,
+        tocHtml: String,
+        replaceExisting: Boolean
+    ): InlineTocInsertResult {
+        val existingNavRegex = Regex(
+            """<nav\b[^>]*(?:class\s*=\s*["'][^"']*\binline-toc\b[^"']*["']|role\s*=\s*["']doc-toc["']|epub:type\s*=\s*["']toc["'])[^>]*>.*?</nav>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        val existingMatch = existingNavRegex.find(xhtmlContent)
+        if (existingMatch != null) {
+            if (!replaceExisting) {
+                return InlineTocInsertResult(
+                    alreadyExists = true,
+                    updatedContent = xhtmlContent,
+                    newCursorOffset = cursorOffset
+                )
+            }
+            val updated = xhtmlContent.replaceRange(existingMatch.range, tocHtml)
+            return InlineTocInsertResult(
+                alreadyExists = false,
+                updatedContent = updated,
+                newCursorOffset = existingMatch.range.first + tocHtml.length
+            )
+        }
+
+        // Determine safe insertion index strictly inside <body>...</body>
+        val bodyOpenMatch = Regex("""<body\b[^>]*>""", RegexOption.IGNORE_CASE).find(xhtmlContent)
+        val bodyCloseMatch = Regex("""</body>""", RegexOption.IGNORE_CASE).find(xhtmlContent)
+
+        val safePos = if (bodyOpenMatch != null) {
+            val minBodyPos = bodyOpenMatch.range.last + 1
+            val maxBodyPos = bodyCloseMatch?.range?.first ?: xhtmlContent.length
+            if (cursorOffset in minBodyPos..maxBodyPos) {
+                // Avoid splitting inside an HTML tag like <p class="|foo">
+                snapOutOfHtmlTag(xhtmlContent, cursorOffset, minBodyPos, maxBodyPos)
+            } else {
+                minBodyPos
+            }
+        } else {
+            // No <body> tag found; safe fallback at end if <?xml exists, else offset
+            val xmlDeclEnd = Regex("""<\?xml[^?]*\?>\s*(?:<!DOCTYPE[^>]*>\s*)?""", RegexOption.IGNORE_CASE)
+                .find(xhtmlContent)?.range?.last?.plus(1) ?: 0
+            cursorOffset.coerceIn(xmlDeclEnd, xhtmlContent.length)
+        }
+
+        val insertion = "\n$tocHtml\n"
+        val updated = buildString {
+            append(xhtmlContent.substring(0, safePos))
+            append(insertion)
+            append(xhtmlContent.substring(safePos))
+        }
+        return InlineTocInsertResult(
+            alreadyExists = false,
+            updatedContent = updated,
+            newCursorOffset = safePos + insertion.length
+        )
+    }
+
+    private fun snapOutOfHtmlTag(text: String, pos: Int, minPos: Int, maxPos: Int): Int {
+        val lastOpen = text.lastIndexOf('<', (pos - 1).coerceAtLeast(0))
+        val lastClose = text.lastIndexOf('>', (pos - 1).coerceAtLeast(0))
+        if (lastOpen > lastClose && lastOpen >= minPos) {
+            val nextClose = text.indexOf('>', pos)
+            if (nextClose in pos until maxPos) {
+                return nextClose + 1
+            }
+        }
+        return pos.coerceIn(minPos, maxPos)
+    }
+
+    /**
+     * Builds a clean, valid XHTML5 <nav class="inline-toc"> link list parsed from nav/ncx & spine headings.
      */
     suspend fun buildInlineTocHtml(
         workspaceDir: File,
         opfRelativePath: String,
         currentChapterRel: String
     ): String = withContext(Dispatchers.IO) {
-        val spineChapters = getSpineChapterPaths(workspaceDir, opfRelativePath)
-        val headingRegex = Regex("""<h([1-2])\b[^>]*>(.*?)</h\1>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-        val items = mutableListOf<Pair<String, String>>()
-
-        for (chapterRel in spineChapters) {
-            val file = runCatching { EpubEngine.safeResolve(workspaceDir, chapterRel) }.getOrNull() ?: continue
-            if (!file.exists()) continue
-            val text = file.readText(Charsets.UTF_8)
-            val href = EpubEngine.computeRelativeHref(currentChapterRel, chapterRel)
-            val matches = headingRegex.findAll(text).toList()
-            if (matches.isEmpty()) {
-                items += href to file.nameWithoutExtension.replace('_', ' ')
-            } else {
-                for (m in matches.take(3)) {
-                    val label = m.groupValues[2].replace(Regex("<[^>]+>"), "").trim()
-                    if (label.isNotBlank()) {
-                        items += href to label
-                    }
-                }
-            }
-        }
-
+        val chapters = extractChapterList(workspaceDir, opfRelativePath)
         buildString {
-            appendLine("""<nav class="inline-toc" aria-label="Table of Contents">""")
+            appendLine("""<nav class="inline-toc" role="doc-toc" aria-label="Table of Contents">""")
             appendLine("  <h2>Table of Contents</h2>")
             appendLine("  <ol>")
-            for ((href, label) in items) {
-                appendLine("""    <li><a href="${EpubEngine.escapeXml(href)}">${EpubEngine.escapeXml(label)}</a></li>""")
+            for (ch in chapters) {
+                val href = EpubEngine.computeRelativeHref(currentChapterRel, ch.relativePath)
+                appendLine("""    <li><a href="${EpubEngine.escapeXml(href)}">${EpubEngine.escapeXml(ch.title)}</a></li>""")
             }
             appendLine("  </ol>")
             append("</nav>")
@@ -538,20 +800,45 @@ class EpubEditorService(
     }
 
     /**
-     * Check Book diagnostics:
-     * 1. XML/XHTML well-formedness with exact line & column numbers
+     * Check Book diagnostics (linear-time, strict XML validation, guaranteed unique IDs):
+     * 1. Strict XML/XHTML well-formedness via both XmlPullParser & DocumentBuilder
      * 2. OPF manifest / spine integrity
      * 3. Broken internal href / src links
      * 4. Missing image alt attributes (with Quick Fix)
-     * 5. Unused CSS class selectors (with Quick Fix)
+     * 5. Unused CSS class selectors (single linear class extraction pass, with brace-safe Quick Fix)
      */
     suspend fun checkBook(
         workspaceDir: File,
         opfRelativePath: String
     ): List<BookDiagnostic> = withContext(Dispatchers.IO) {
         val diagnostics = mutableListOf<BookDiagnostic>()
+        fun addDiagnostic(
+            keyPrefix: String,
+            severity: DiagnosticSeverity,
+            relativePath: String,
+            lineNumber: Int?,
+            columnNumber: Int?,
+            title: String,
+            detail: String,
+            quickFixKind: QuickFixKind = QuickFixKind.NONE,
+            quickFixPayload: String? = null
+        ) {
+            diagnostics += BookDiagnostic(
+                id = "${keyPrefix}_${diagnostics.size}",
+                severity = severity,
+                relativePath = relativePath,
+                lineNumber = lineNumber,
+                columnNumber = columnNumber,
+                title = title,
+                detail = detail,
+                quickFixKind = quickFixKind,
+                quickFixPayload = quickFixPayload
+            )
+        }
+
         val files = listArchiveFiles(workspaceDir, opfRelativePath)
         val existingSet = files.map { it.relativePath }.toSet()
+        val existingLowerSet = files.map { it.relativePath.lowercase() }.toSet()
         val opfDirRel = opfRelativePath.substringBeforeLast('/', "")
 
         // 1. Validate XML well-formedness on OPF, XHTML, NCX
@@ -568,14 +855,21 @@ class EpubEditorService(
                 }
                 val xmlError = validateXmlStrict(text)
                 if (xmlError != null) {
-                    diagnostics += BookDiagnostic(
-                        id = "xml_${fileInfo.relativePath}_${xmlError.lineNumber}",
+                    addDiagnostic(
+                        keyPrefix = "xml_${fileInfo.relativePath}",
                         severity = DiagnosticSeverity.ERROR,
                         relativePath = fileInfo.relativePath,
-                        lineNumber = xmlError.lineNumber.takeIf { it > 0 },
-                        columnNumber = xmlError.columnNumber.takeIf { it > 0 },
+                        lineNumber = xmlError.lineNumber,
+                        columnNumber = xmlError.columnNumber,
                         title = "Malformed XML / XHTML",
-                        detail = "${xmlError.message ?: "Syntax error"} (line ${xmlError.lineNumber}, col ${xmlError.columnNumber})"
+                        detail = buildString {
+                            append(xmlError.message)
+                            if (xmlError.lineNumber != null) {
+                                append(" (line ${xmlError.lineNumber}")
+                                if (xmlError.columnNumber != null) append(", col ${xmlError.columnNumber}")
+                                append(")")
+                            }
+                        }
                     )
                 }
             } else if (fileInfo.group == EpubFileGroup.STYLES) {
@@ -587,16 +881,18 @@ class EpubEditorService(
         val opfFile = EpubEngine.safeResolve(workspaceDir, opfRelativePath)
         if (opfFile.exists()) {
             val opfText = opfFile.readText(Charsets.UTF_8)
-            val manifestItems = Regex("""<item\b[^>]*id="([^"]+)"[^>]*href="([^"]+)"[^>]*/>""")
-                .findAll(opfText)
-                .map { it.groupValues[1] to EpubEngine.combineRelativePath(opfDirRel, it.groupValues[2]) }
-                .toMap()
-            val manifestPaths = manifestItems.values.toSet()
+            val manifestItems = mutableMapOf<String, String>()
+            for (m in Regex("""<item\b[^>]*>""", RegexOption.IGNORE_CASE).findAll(opfText)) {
+                val id = extractAttr(m.value, "id") ?: continue
+                val href = extractAttr(m.value, "href") ?: continue
+                manifestItems[id] = EpubEngine.combineRelativePath(opfDirRel, href)
+            }
+            val manifestPathsLower = manifestItems.values.map { it.lowercase() }.toSet()
 
             for ((id, resolvedPath) in manifestItems) {
-                if (resolvedPath !in existingSet) {
-                    diagnostics += BookDiagnostic(
-                        id = "manifest_missing_$id",
+                if (resolvedPath !in existingSet && resolvedPath.lowercase() !in existingLowerSet) {
+                    addDiagnostic(
+                        keyPrefix = "manifest_missing_$id",
                         severity = DiagnosticSeverity.ERROR,
                         relativePath = opfRelativePath,
                         lineNumber = findLineNumber(opfText, id),
@@ -609,9 +905,11 @@ class EpubEditorService(
 
             // Unregistered files in workspace
             for (f in files) {
-                if (f.relativePath != opfRelativePath && f.relativePath !in manifestPaths) {
-                    diagnostics += BookDiagnostic(
-                        id = "unregistered_${f.relativePath}",
+                if (!f.relativePath.equals(opfRelativePath, ignoreCase = true) &&
+                    f.relativePath.lowercase() !in manifestPathsLower
+                ) {
+                    addDiagnostic(
+                        keyPrefix = "unregistered_${f.relativePath}",
                         severity = DiagnosticSeverity.WARNING,
                         relativePath = opfRelativePath,
                         lineNumber = null,
@@ -625,11 +923,13 @@ class EpubEditorService(
             }
 
             // Spine itemrefs
-            val spineRefs = Regex("""<itemref\b[^>]*idref="([^"]+)"""").findAll(opfText).map { it.groupValues[1] }
+            val spineRefs = Regex("""<itemref\b[^>]*>""", RegexOption.IGNORE_CASE)
+                .findAll(opfText)
+                .mapNotNull { extractAttr(it.value, "idref") }
             for (ref in spineRefs) {
                 if (ref !in manifestItems) {
-                    diagnostics += BookDiagnostic(
-                        id = "spine_broken_$ref",
+                    addDiagnostic(
+                        keyPrefix = "spine_broken_$ref",
                         severity = DiagnosticSeverity.ERROR,
                         relativePath = opfRelativePath,
                         lineNumber = findLineNumber(opfText, ref),
@@ -642,7 +942,7 @@ class EpubEditorService(
         }
 
         // 3. Broken internal href/src links & 4. Missing img alt attributes
-        val linkRegex = Regex("""(?:href|src)\s*=\s*"([^"]+)"""", RegexOption.IGNORE_CASE)
+        val linkRegex = Regex("""\b(?:href|src)\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
         val imgRegex = Regex("""<img\b([^>]*)>""", RegexOption.IGNORE_CASE)
 
         for ((relPath, xhtml) in allXhtmlContents) {
@@ -657,9 +957,9 @@ class EpubEditorService(
                 ) continue
 
                 val resolved = EpubEngine.combineRelativePath(baseDir, target)
-                if (resolved !in existingSet) {
-                    diagnostics += BookDiagnostic(
-                        id = "broken_link_${relPath}_${m.range.first}",
+                if (resolved !in existingSet && resolved.lowercase() !in existingLowerSet) {
+                    addDiagnostic(
+                        keyPrefix = "broken_link_$relPath",
                         severity = DiagnosticSeverity.ERROR,
                         relativePath = relPath,
                         lineNumber = offsetToLine(xhtml, m.range.first),
@@ -672,9 +972,9 @@ class EpubEditorService(
 
             for (m in imgRegex.findAll(xhtml)) {
                 val attrs = m.groupValues[1]
-                if (!attrs.contains("alt=", ignoreCase = true)) {
-                    diagnostics += BookDiagnostic(
-                        id = "missing_alt_${relPath}_${m.range.first}",
+                if (!Regex("""\balt\s*=""", RegexOption.IGNORE_CASE).containsMatchIn(attrs)) {
+                    addDiagnostic(
+                        keyPrefix = "missing_alt_$relPath",
                         severity = DiagnosticSeverity.WARNING,
                         relativePath = relPath,
                         lineNumber = offsetToLine(xhtml, m.range.first),
@@ -688,17 +988,29 @@ class EpubEditorService(
             }
         }
 
-        // 5. Unused CSS class selectors
-        val combinedMarkup = allXhtmlContents.values.joinToString("\n")
-        val cssClassRuleRegex = Regex("""\.([a-zA-Z_-][a-zA-Z0-9_-]*)\s*\{[^}]*\}""")
+        // 5. Unused CSS class selectors — ONE linear pass to collect all referenced CSS classes!
+        val usedClasses = HashSet<String>()
+        val classAttrRegex = Regex("""\bclass\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        for (xhtml in allXhtmlContents.values) {
+            for (m in classAttrRegex.findAll(xhtml)) {
+                val tokens = m.groupValues[1].trim().split(Regex("\\s+"))
+                for (tok in tokens) {
+                    if (tok.isNotEmpty()) usedClasses += tok
+                }
+            }
+        }
+
+        val cssClassRuleRegex = Regex("""(?:^|[},;\s])\.([a-zA-Z_-][a-zA-Z0-9_-]*)\s*\{""")
         for ((cssPath, css) in cssContents) {
-            for (m in cssClassRuleRegex.findAll(css)) {
+            // Strip CSS comments before scanning selectors
+            val strippedCss = css.replace(Regex("""/\*.*?\*/""", RegexOption.DOT_MATCHES_ALL)) { " ".repeat(it.value.length) }
+            val seenInFile = HashSet<String>()
+            for (m in cssClassRuleRegex.findAll(strippedCss)) {
                 val className = m.groupValues[1]
-                val used = Regex("""class\s*=\s*"[^"]*\b${Regex.escape(className)}\b[^"]*"""")
-                    .containsMatchIn(combinedMarkup)
-                if (!used) {
-                    diagnostics += BookDiagnostic(
-                        id = "unused_css_${cssPath}_$className",
+                if (!seenInFile.add(className)) continue
+                if (className !in usedClasses) {
+                    addDiagnostic(
+                        keyPrefix = "unused_css_${cssPath}_$className",
                         severity = DiagnosticSeverity.INFO,
                         relativePath = cssPath,
                         lineNumber = offsetToLine(css, m.range.first),
@@ -725,17 +1037,24 @@ class EpubEditorService(
                 val file = EpubEngine.safeResolve(workspaceDir, diagnostic.relativePath)
                 if (!file.exists()) return@withContext false
                 val text = file.readText(Charsets.UTF_8)
-                val fixed = Regex("""<img\b((?:(?!alt=)[^>])*)>""", RegexOption.IGNORE_CASE)
+                val fixed = Regex("""<img\b([^>]*)>""", RegexOption.IGNORE_CASE)
                     .replace(text) { m ->
-                        val inside = m.groupValues[1].trimEnd()
-                        if (inside.endsWith("/")) {
-                            """<img ${inside.dropLast(1).trim()} alt="Illustration"/>"""
+                        val inside = m.groupValues[1]
+                        if (Regex("""\balt\s*=""", RegexOption.IGNORE_CASE).containsMatchIn(inside)) {
+                            m.value
                         } else {
-                            """<img $inside alt="Illustration">"""
+                            val trimmed = inside.trimEnd()
+                            if (trimmed.endsWith("/")) {
+                                """<img ${trimmed.dropLast(1).trim()} alt="Illustration"/>"""
+                            } else {
+                                """<img ${trimmed.trim()} alt="Illustration">"""
+                            }
                         }
                     }
-                file.writeText(fixed, Charsets.UTF_8)
-                fixed != text
+                if (fixed != text) {
+                    file.writeText(fixed, Charsets.UTF_8)
+                    true
+                } else false
             }
 
             QuickFixKind.REMOVE_UNUSED_CSS -> {
@@ -743,10 +1062,11 @@ class EpubEditorService(
                 val file = EpubEngine.safeResolve(workspaceDir, diagnostic.relativePath)
                 if (!file.exists()) return@withContext false
                 val text = file.readText(Charsets.UTF_8)
-                val fixed = Regex("""\s*\.${Regex.escape(className)}\s*\{[^}]*\}\s*""")
-                    .replace(text, "\n")
-                file.writeText(fixed.trim() + "\n", Charsets.UTF_8)
-                fixed != text
+                val fixed = removeCssClassRuleSafely(text, className)
+                if (fixed != text) {
+                    file.writeText(fixed, Charsets.UTF_8)
+                    true
+                } else false
             }
 
             QuickFixKind.REGISTER_MISSING_MANIFEST -> {
@@ -777,6 +1097,48 @@ class EpubEditorService(
 
             QuickFixKind.NONE -> false
         }
+    }
+
+    /**
+     * Removes simple standalone CSS class blocks `.className { ... }` cleanly in linear time
+     * without catastrophic regex backtracking.
+     */
+    private fun removeCssClassRuleSafely(css: String, className: String): String {
+        val pattern = Regex("""(^|[}\n;])[ \t]*\.${Regex.escape(className)}\s*\{""")
+        var current = css
+        while (true) {
+            val match = pattern.find(current) ?: break
+            val prefixKeepEnd = match.groupValues[1].let { prefix ->
+                if (prefix.isEmpty()) match.range.first else match.range.first + prefix.length
+            }
+            val openBraceIdx = current.indexOf('{', prefixKeepEnd)
+            if (openBraceIdx < 0) break
+
+            var depth = 0
+            var closeBraceIdx = -1
+            for (i in openBraceIdx until current.length) {
+                when (current[i]) {
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) {
+                            closeBraceIdx = i
+                            break
+                        }
+                    }
+                }
+            }
+            if (closeBraceIdx < 0) break
+
+            var removeEnd = closeBraceIdx + 1
+            while (removeEnd < current.length && (current[removeEnd] == ' ' || current[removeEnd] == '\t' || current[removeEnd] == '\r' || current[removeEnd] == '\n')) {
+                removeEnd++
+            }
+            current = current.substring(0, prefixKeepEnd) +
+                (if (prefixKeepEnd > 0 && current[prefixKeepEnd - 1] != '\n') "\n" else "") +
+                current.substring(removeEnd)
+        }
+        return current
     }
 
     fun updateOpfMetadataFields(
@@ -812,7 +1174,6 @@ class EpubEditorService(
         if (language.isNotBlank()) upsertDc("language", language)
         if (description.isNotBlank()) upsertDc("description", description)
 
-        // Replace subjects cleanly
         opf = opf.replace(Regex("""\s*<dc:subject\b[^>]*>.*?</dc:subject>""", RegexOption.DOT_MATCHES_ALL), "")
         if (tags.isNotEmpty()) {
             val subjectTags = tags.joinToString("\n") { "    <dc:subject>${EpubEngine.escapeXml(it)}</dc:subject>" }
@@ -834,14 +1195,64 @@ class EpubEditorService(
         if (!opfFile.exists()) return emptyList()
         val opfText = opfFile.readText(Charsets.UTF_8)
         val opfDirRel = opfRelativePath.substringBeforeLast('/', "")
-        val idToHref = Regex("""<item\b[^>]*id="([^"]+)"[^>]*href="([^"]+)"""")
+        val idToHref = mutableMapOf<String, String>()
+        for (m in Regex("""<item\b[^>]*>""", RegexOption.IGNORE_CASE).findAll(opfText)) {
+            val id = extractAttr(m.value, "id") ?: continue
+            val href = extractAttr(m.value, "href") ?: continue
+            idToHref[id] = href
+        }
+        return Regex("""<itemref\b[^>]*>""", RegexOption.IGNORE_CASE)
             .findAll(opfText)
-            .associate { it.groupValues[1] to it.groupValues[2] }
-        return Regex("""<itemref\b[^>]*idref="([^"]+)"""")
-            .findAll(opfText)
-            .mapNotNull { idToHref[it.groupValues[1]] }
+            .mapNotNull { extractAttr(it.value, "idref") }
+            .mapNotNull { idToHref[it] }
             .map { EpubEngine.combineRelativePath(opfDirRel, it) }
             .toList()
+    }
+
+    private fun findManifestItemTagByHref(
+        opfContent: String,
+        opfRelativePath: String,
+        targetRelativePath: String
+    ): String? {
+        val opfDirRel = opfRelativePath.substringBeforeLast('/', "")
+        val items = Regex("""<item\b[^>]*>""", RegexOption.IGNORE_CASE).findAll(opfContent)
+        for (m in items) {
+            val href = extractAttr(m.value, "href") ?: continue
+            val resolved = EpubEngine.combineRelativePath(opfDirRel, href)
+            if (resolved.equals(targetRelativePath, ignoreCase = true)) {
+                return m.value
+            }
+        }
+        return null
+    }
+
+    private fun extractAttr(tag: String, attrName: String): String? {
+        val rx = Regex("""\b${Regex.escape(attrName)}\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
+        val match = rx.find(tag) ?: return null
+        return match.groupValues[1].ifEmpty { match.groupValues[2] }
+    }
+
+    private fun stripTokenFromPropertiesAttr(opf: String, token: String): String {
+        return Regex("""\s+properties\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE).replace(opf) { m ->
+            val remaining = m.groupValues[1]
+                .split(Regex("\\s+"))
+                .filter { it.isNotBlank() && !it.equals(token, ignoreCase = true) }
+            if (remaining.isEmpty()) "" else """ properties="${remaining.joinToString(" ")}""""
+        }
+    }
+
+    private fun addTokenToItemProperties(itemTag: String, token: String): String {
+        val propRegex = Regex("""properties\s*=\s*["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+        val match = propRegex.find(itemTag)
+        return if (match != null) {
+            val tokens = match.groupValues[1].split(Regex("\\s+")).filter { it.isNotBlank() }.toMutableList()
+            if (tokens.none { it.equals(token, ignoreCase = true) }) tokens += token
+            itemTag.replaceRange(match.range, """properties="${tokens.joinToString(" ")}"""")
+        } else if (itemTag.trimEnd().endsWith("/>")) {
+            itemTag.replace("/>", """ properties="$token"/>""")
+        } else {
+            itemTag.replace(">", """ properties="$token">""")
+        }
     }
 
     private suspend fun resolveScopeFiles(
@@ -878,7 +1289,46 @@ class EpubEditorService(
         return runCatching { Regex(pattern, options) }
     }
 
-    private fun validateXmlStrict(content: String): SAXParseException? {
+    /**
+     * Strict XML/XHTML validation using XmlPullParser (for exact Expat/KXml errors with line/column)
+     * plus DocumentBuilder verification so broken XHTML shown in WebView Preview is ALWAYS reported.
+     */
+    private fun validateXmlStrict(content: String): XmlValidationFailure? {
+        // 1. Check prolog rule: XML declaration must appear at byte 0 (after optional BOM/whitespace)
+        val trimmedStart = content.trimStart('\uFEFF', ' ', '\t', '\r', '\n')
+        val xmlDeclIdx = content.indexOf("<?xml", ignoreCase = true)
+        if (xmlDeclIdx > 0 && !trimmedStart.startsWith("<?xml", ignoreCase = true)) {
+            return XmlValidationFailure(
+                message = "XML declaration allowed only at the start of the document",
+                lineNumber = offsetToLine(content, xmlDeclIdx),
+                columnNumber = 1
+            )
+        }
+
+        // 2. XmlPullParser strict pass (catches undeclared prefixes, mismatched tags, unclosed elements)
+        try {
+            val parser = Xml.newPullParser()
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true)
+            parser.setInput(StringReader(content))
+            var event = parser.eventType
+            while (event != XmlPullParser.END_DOCUMENT) {
+                event = parser.next()
+            }
+        } catch (e: XmlPullParserException) {
+            return XmlValidationFailure(
+                message = e.message?.substringBefore("\n")?.trim() ?: "Malformed XML syntax",
+                lineNumber = e.lineNumber.takeIf { it > 0 },
+                columnNumber = e.columnNumber.takeIf { it > 0 }
+            )
+        } catch (e: Exception) {
+            return XmlValidationFailure(
+                message = e.message ?: "XML parse failure",
+                lineNumber = 1,
+                columnNumber = 1
+            )
+        }
+
+        // 3. DocumentBuilder pass (catches additional DOM/entity issues without swallowing errors)
         var firstError: SAXParseException? = null
         try {
             val builder = EpubEngine.newSafeDocumentBuilderFactory().newDocumentBuilder()
@@ -894,11 +1344,28 @@ class EpubEditorService(
             })
             builder.parse(InputSource(StringReader(content)))
         } catch (e: SAXParseException) {
-            return firstError ?: e
-        } catch (_: Exception) {
-            return firstError
+            val err = firstError ?: e
+            return XmlValidationFailure(
+                message = err.message ?: "Malformed XML",
+                lineNumber = err.lineNumber.takeIf { it > 0 },
+                columnNumber = err.columnNumber.takeIf { it > 0 }
+            )
+        } catch (e: Exception) {
+            val err = firstError
+            return XmlValidationFailure(
+                message = err?.message ?: e.message ?: "Malformed XML",
+                lineNumber = err?.lineNumber?.takeIf { it > 0 },
+                columnNumber = err?.columnNumber?.takeIf { it > 0 }
+            )
         }
-        return firstError
+
+        return firstError?.let {
+            XmlValidationFailure(
+                message = it.message ?: "Malformed XML",
+                lineNumber = it.lineNumber.takeIf { l -> l > 0 },
+                columnNumber = it.columnNumber.takeIf { c -> c > 0 }
+            )
+        }
     }
 
     private fun offsetToLine(content: String, offset: Int): Int {

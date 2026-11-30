@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.LibraryBooks
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Add
@@ -91,6 +92,7 @@ fun LibraryScreen(
     viewModel: LibraryViewModel,
     isSignedIn: Boolean,
     onOpenSyncTab: () -> Unit,
+    onOpenInReader: (String) -> Unit,
     onOpenInEditor: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -324,6 +326,7 @@ fun LibraryScreen(
                                     book = book,
                                     selected = book.id == state.selectedBookId,
                                     onClick = { viewModel.selectBook(book.id) },
+                                    onQuickRead = { onOpenInReader(book.id) },
                                     onQuickEdit = { onOpenInEditor(book.id) }
                                 )
                             }
@@ -339,6 +342,7 @@ fun LibraryScreen(
                                     book = book,
                                     selected = book.id == state.selectedBookId,
                                     onClick = { viewModel.selectBook(book.id) },
+                                    onQuickRead = { onOpenInReader(book.id) },
                                     onQuickEdit = { onOpenInEditor(book.id) }
                                 )
                             }
@@ -354,6 +358,7 @@ fun LibraryScreen(
                         isSearchingMetadata = state.isSearchingMetadata,
                         metadataCandidates = state.metadataCandidates,
                         onClose = { viewModel.selectBook(null) },
+                        onOpenInReader = onOpenInReader,
                         onOpenInEditor = onOpenInEditor,
                         onSaveMetadata = viewModel::saveBookMetadata,
                         onFetchMetadata = viewModel::fetchOnlineMetadata,
@@ -382,6 +387,10 @@ fun LibraryScreen(
                         isSearchingMetadata = state.isSearchingMetadata,
                         metadataCandidates = state.metadataCandidates,
                         onClose = { viewModel.selectBook(null) },
+                        onOpenInReader = { id ->
+                            viewModel.selectBook(null)
+                            onOpenInReader(id)
+                        },
                         onOpenInEditor = { id ->
                             viewModel.selectBook(null)
                             onOpenInEditor(id)
@@ -419,6 +428,7 @@ private fun BookGridCard(
     book: BookItem,
     selected: Boolean,
     onClick: () -> Unit,
+    onQuickRead: () -> Unit,
     onQuickEdit: () -> Unit
 ) {
     Card(
@@ -452,22 +462,40 @@ private fun BookGridCard(
                     )
                 }
                 if (book.hasLocalFile) {
-                    Surface(
-                        onClick = onQuickEdit,
-                        shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
                             .padding(8.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Code,
-                            contentDescription = "Open in EPUB Editor",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier
-                                .padding(6.dp)
-                                .size(18.dp)
-                        )
+                        Surface(
+                            onClick = onQuickRead,
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.94f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.MenuBook,
+                                contentDescription = "Read EPUB",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .padding(6.dp)
+                                    .size(18.dp)
+                            )
+                        }
+                        Surface(
+                            onClick = onQuickEdit,
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Code,
+                                contentDescription = "Open in EPUB Editor",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier
+                                    .padding(6.dp)
+                                    .size(18.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -523,6 +551,7 @@ private fun BookListRowCard(
     book: BookItem,
     selected: Boolean,
     onClick: () -> Unit,
+    onQuickRead: () -> Unit,
     onQuickEdit: () -> Unit
 ) {
     Card(
@@ -587,12 +616,21 @@ private fun BookListRowCard(
                 }
             }
             if (book.hasLocalFile) {
-                IconButton(onClick = onQuickEdit) {
-                    Icon(
-                        imageVector = Icons.Default.Code,
-                        contentDescription = "Edit EPUB",
-                        tint = MaterialTheme.colorScheme.primary
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onQuickRead) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.MenuBook,
+                            contentDescription = "Read EPUB",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    IconButton(onClick = onQuickEdit) {
+                        Icon(
+                            imageVector = Icons.Default.Code,
+                            contentDescription = "Edit EPUB",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             } else {
                 Icon(

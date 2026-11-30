@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.DarkMode
@@ -86,6 +87,7 @@ import kotlinx.coroutines.launch
 fun EditorStudioScreen(
     bookId: String,
     viewModel: EditorStudioViewModel,
+    onOpenReader: (String) -> Unit,
     onExitEditor: () -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -171,6 +173,15 @@ fun EditorStudioScreen(
                                     }
                                 }
                                 IconButton(
+                                    onClick = {
+                                        viewModel.saveBook { onOpenReader(bookId) }
+                                    },
+                                    enabled = !state.isSaving,
+                                    modifier = Modifier.testTag("editor_open_reader_button")
+                                ) {
+                                    Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = "Read book in Reader")
+                                }
+                                IconButton(
                                     onClick = { viewModel.toggleFindBar() },
                                     modifier = Modifier.testTag("editor_toggle_find_button")
                                 ) {
@@ -254,12 +265,16 @@ fun EditorStudioScreen(
                             Row(modifier = Modifier.fillMaxSize()) {
                                 ArchiveFileTreePanel(
                                     files = state.files,
+                                    opfRelativePath = state.opfRelativePath,
                                     activeFileRel = state.activeFile?.relativePath,
                                     dirtyFiles = state.dirtyFiles,
                                     onSelectFile = { viewModel.selectFile(it) },
                                     onImportAssets = { importAssetsLauncher.launch(arrayOf("*/*")) },
                                     onSetAsCover = viewModel::setFileAsCover,
+                                    onRevokeCover = viewModel::revokeCoverRole,
                                     onSetAsToc = viewModel::setFileAsToc,
+                                    onRevokeToc = viewModel::revokeTocRole,
+                                    onDeleteFile = viewModel::requestDeleteFile,
                                     modifier = Modifier.width(240.dp)
                                 )
                                 VerticalDivider()
@@ -294,6 +309,7 @@ fun EditorStudioScreen(
                                     if (state.activePane == EditorPaneTab.CHECK) {
                                         CheckBookDiagnosticsPane(
                                             diagnostics = state.diagnostics,
+                                            isBusy = state.isCheckingBook,
                                             onRunCheck = viewModel::runCheckBook,
                                             onJumpToDiagnostic = { diag ->
                                                 state.files.firstOrNull { it.relativePath == diag.relativePath }?.let {
@@ -357,6 +373,7 @@ fun EditorStudioScreen(
                                 EditorPaneTab.CHECK -> {
                                     CheckBookDiagnosticsPane(
                                         diagnostics = state.diagnostics,
+                                        isBusy = state.isCheckingBook,
                                         onRunCheck = viewModel::runCheckBook,
                                         onJumpToDiagnostic = { diag ->
                                             state.files.firstOrNull { it.relativePath == diag.relativePath }?.let {
@@ -377,10 +394,12 @@ fun EditorStudioScreen(
             } else {
                 ModalNavigationDrawer(
                     drawerState = drawerState,
+                    gesturesEnabled = drawerState.isOpen,
                     drawerContent = {
                         ModalDrawerSheet(modifier = Modifier.width(300.dp)) {
                             ArchiveFileTreePanel(
                                 files = state.files,
+                                opfRelativePath = state.opfRelativePath,
                                 activeFileRel = state.activeFile?.relativePath,
                                 dirtyFiles = state.dirtyFiles,
                                 onSelectFile = { file ->
@@ -389,7 +408,10 @@ fun EditorStudioScreen(
                                 },
                                 onImportAssets = { importAssetsLauncher.launch(arrayOf("*/*")) },
                                 onSetAsCover = viewModel::setFileAsCover,
-                                onSetAsToc = viewModel::setFileAsToc
+                                onRevokeCover = viewModel::revokeCoverRole,
+                                onSetAsToc = viewModel::setFileAsToc,
+                                onRevokeToc = viewModel::revokeTocRole,
+                                onDeleteFile = viewModel::requestDeleteFile
                             )
                         }
                     },
@@ -441,6 +463,48 @@ fun EditorStudioScreen(
                 },
                 onCloneToLibrary = { cloneTitle ->
                     viewModel.cloneAsNewLibraryBook(cloneTitle)
+                }
+            )
+        }
+
+        // Duplicate Inline ToC confirmation dialog
+        if (state.showReplaceInlineTocDialog) {
+            AlertDialog(
+                onDismissRequest = viewModel::dismissReplaceInlineTocDialog,
+                title = { Text("Inline ToC Already Exists") },
+                text = {
+                    Text("This document already contains an inline Table of Contents (<nav class=\"inline-toc\">). Replace it with an updated chapter list?")
+                },
+                confirmButton = {
+                    Button(onClick = { viewModel.insertInlineTocAtCursor(forceReplaceExisting = true) }) {
+                        Text("Replace Existing ToC")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = viewModel::dismissReplaceInlineTocDialog) {
+                        Text("Keep Existing")
+                    }
+                }
+            )
+        }
+
+        // Delete Archive File confirmation dialog
+        state.pendingDeleteFile?.let { fileToDelete ->
+            AlertDialog(
+                onDismissRequest = viewModel::dismissDeleteFileDialog,
+                title = { Text("Delete File from EPUB?") },
+                text = {
+                    Text("Remove '${fileToDelete.displayName}' from the archive and strip its <manifest> and <spine> references in content.opf?")
+                },
+                confirmButton = {
+                    Button(onClick = viewModel::confirmDeleteFile) {
+                        Text("Delete File")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = viewModel::dismissDeleteFileDialog) {
+                        Text("Cancel")
+                    }
                 }
             )
         }

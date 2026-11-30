@@ -51,6 +51,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.data.FolioRepository
 import com.example.data.local.OpdsCredentialStore
+import com.example.data.local.ReaderPreferencesStore
 import com.example.data.remote.AuthHelper
 import com.example.data.remote.CloudSyncRepository
 import com.example.data.remote.MetadataNetworkService
@@ -58,11 +59,13 @@ import com.example.engine.epub.EpubEditorService
 import com.example.engine.epub.EpubEngine
 import com.example.engine.plugin.PluginEngine
 import com.example.ui.screens.EditorStudioScreen
+import com.example.ui.screens.EpubReaderScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.PluginsScreen
 import com.example.ui.screens.SyncOpdsScreen
 import com.example.ui.theme.FolioStudioTheme
 import com.example.ui.viewmodel.EditorStudioViewModel
+import com.example.ui.viewmodel.EpubReaderViewModel
 import com.example.ui.viewmodel.LibraryViewModel
 import com.example.ui.viewmodel.PluginSyncViewModel
 import com.google.firebase.Firebase
@@ -71,12 +74,14 @@ import com.google.firebase.auth.auth
 
 const val ROUTE_MAIN_SHELL = "main_shell"
 const val ROUTE_EDITOR_STUDIO = "editor_studio/{bookId}"
+const val ROUTE_READER = "reader/{bookId}"
 
 class FolioAppContainer private constructor(context: Context) {
     private val appContext = context.applicationContext
     val epubEngine: EpubEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { EpubEngine(appContext) }
     val editorService: EpubEditorService by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { EpubEditorService(appContext, epubEngine) }
     val credentialStore: OpdsCredentialStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { OpdsCredentialStore(appContext) }
+    val readerPreferencesStore: ReaderPreferencesStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { ReaderPreferencesStore(appContext) }
     val metadataService: MetadataNetworkService by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { MetadataNetworkService(credentialStore) }
     val pluginEngine: PluginEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { PluginEngine(epubEngine, editorService, metadataService) }
     val cloudSync: CloudSyncRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { CloudSyncRepository(appContext) }
@@ -98,6 +103,7 @@ class FolioAppContainer private constructor(context: Context) {
             return when {
                 modelClass.isAssignableFrom(LibraryViewModel::class.java) -> LibraryViewModel(repository) as T
                 modelClass.isAssignableFrom(EditorStudioViewModel::class.java) -> EditorStudioViewModel(repository) as T
+                modelClass.isAssignableFrom(EpubReaderViewModel::class.java) -> EpubReaderViewModel(repository, readerPreferencesStore) as T
                 modelClass.isAssignableFrom(PluginSyncViewModel::class.java) -> PluginSyncViewModel(appContext, repository) as T
                 else -> throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
             }
@@ -174,6 +180,9 @@ private fun FolioStudioRoot(container: FolioAppContainer) {
                     currentUser = user
                     container.repository.setSignedInUid(user?.uid)
                 },
+                onOpenReader = { bookId ->
+                    navController.navigate("reader/$bookId")
+                },
                 onOpenStandaloneEditor = { bookId ->
                     navController.navigate("editor_studio/$bookId")
                 }
@@ -193,7 +202,34 @@ private fun FolioStudioRoot(container: FolioAppContainer) {
             EditorStudioScreen(
                 bookId = bookId,
                 viewModel = editorViewModel,
+                onOpenReader = { id ->
+                    navController.navigate("reader/$id") {
+                        launchSingleTop = true
+                    }
+                },
                 onExitEditor = { navController.popBackStack() }
+            )
+        }
+
+        // BookFlow-inspired Distraction-Free EPUB Reader
+        composable(
+            route = ROUTE_READER,
+            arguments = listOf(navArgument("bookId") { type = NavType.StringType })
+        ) { backStackEntry ->
+            val bookId = backStackEntry.arguments?.getString("bookId").orEmpty()
+            val readerViewModel: EpubReaderViewModel = viewModel(
+                key = "reader_$bookId",
+                factory = vmFactory
+            )
+            EpubReaderScreen(
+                bookId = bookId,
+                viewModel = readerViewModel,
+                onExitReader = { navController.popBackStack() },
+                onOpenInEditor = { id ->
+                    navController.navigate("editor_studio/$id") {
+                        launchSingleTop = true
+                    }
+                }
             )
         }
     }
@@ -205,6 +241,7 @@ private fun MainThreeTabShell(
     pluginSyncViewModel: PluginSyncViewModel,
     currentUser: com.google.firebase.auth.FirebaseUser?,
     onAuthChanged: (com.google.firebase.auth.FirebaseUser?) -> Unit,
+    onOpenReader: (String) -> Unit,
     onOpenStandaloneEditor: (String) -> Unit
 ) {
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
@@ -260,6 +297,7 @@ private fun MainThreeTabShell(
                         currentUser = currentUser,
                         onOpenSyncTab = { selectedTab = 2 },
                         onAuthChanged = onAuthChanged,
+                        onOpenReader = onOpenReader,
                         onOpenStandaloneEditor = onOpenStandaloneEditor
                     )
                 }
@@ -298,6 +336,7 @@ private fun MainThreeTabShell(
                         currentUser = currentUser,
                         onOpenSyncTab = { selectedTab = 2 },
                         onAuthChanged = onAuthChanged,
+                        onOpenReader = onOpenReader,
                         onOpenStandaloneEditor = onOpenStandaloneEditor
                     )
                 }
@@ -314,6 +353,7 @@ private fun TabContentHost(
     currentUser: com.google.firebase.auth.FirebaseUser?,
     onOpenSyncTab: () -> Unit,
     onAuthChanged: (com.google.firebase.auth.FirebaseUser?) -> Unit,
+    onOpenReader: (String) -> Unit,
     onOpenStandaloneEditor: (String) -> Unit
 ) {
     when (selectedTab) {
@@ -321,6 +361,7 @@ private fun TabContentHost(
             viewModel = libraryViewModel,
             isSignedIn = currentUser != null,
             onOpenSyncTab = onOpenSyncTab,
+            onOpenInReader = onOpenReader,
             onOpenInEditor = onOpenStandaloneEditor
         )
         1 -> PluginsScreen(viewModel = pluginSyncViewModel)

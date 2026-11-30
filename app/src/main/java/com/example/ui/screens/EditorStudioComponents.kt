@@ -1,11 +1,7 @@
 package com.example.ui.screens
 
 import android.annotation.SuppressLint
-import android.net.Uri
-import android.webkit.WebResourceRequest
-import android.webkit.WebResourceResponse
 import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,7 +12,6 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -28,11 +23,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.FindReplace
@@ -51,6 +49,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -60,6 +59,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -76,7 +76,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.webkit.WebViewAssetLoader
 import com.example.engine.epub.BookDiagnostic
 import com.example.engine.epub.DiagnosticSeverity
 import com.example.engine.epub.EpubArchiveFile
@@ -85,6 +84,7 @@ import com.example.engine.epub.FindMode
 import com.example.engine.epub.FindScope
 import com.example.engine.epub.QuickFixKind
 import com.example.engine.epub.SearchMatchSnippet
+import com.example.engine.epub.WorkspaceWebViewHelper
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import java.io.File
 
@@ -143,29 +143,48 @@ fun WindowedMonospaceCodeEditor(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "Windowed Editor · Lines ${startLineIdx + 1}–$endLineIdx of ${lines.size} (${content.length / 1024} KB)",
+                        text = "Lines ${startLineIdx + 1}–$endLineIdx / ${lines.size} (${(content.length / 1024).coerceAtLeast(1)} KB)",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        TextButton(
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        IconButton(
                             onClick = { if (safePage > 0) activePage = safePage - 1 },
-                            enabled = safePage > 0
-                        ) { Text("Prev") }
+                            enabled = safePage > 0,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowLeft,
+                                contentDescription = "Previous page"
+                            )
+                        }
                         Text(
                             text = "${safePage + 1}/$totalPages",
                             style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.align(Alignment.CenterVertically)
+                            maxLines = 1,
+                            softWrap = false
                         )
-                        TextButton(
+                        IconButton(
                             onClick = { if (safePage < totalPages - 1) activePage = safePage + 1 },
-                            enabled = safePage < totalPages - 1
-                        ) { Text("Next") }
+                            enabled = safePage < totalPages - 1,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                                contentDescription = "Next page"
+                            )
+                        }
                     }
                 }
             }
@@ -245,8 +264,9 @@ fun WindowedMonospaceCodeEditor(
 }
 
 /**
- * Sandboxed WebView live preview using androidx.webkit.WebViewAssetLoader mapped strictly
- * to workspaces/{bookId}/. JavaScript and raw file:// access are explicitly disabled.
+ * Sandboxed WebView live preview using WorkspaceWebViewHelper mapped strictly
+ * to workspaces/{bookId}/. JavaScript and raw file:// access are explicitly disabled,
+ * while local EPUB images, SVG wrappers, fonts, and CSS render reliably.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -280,73 +300,47 @@ fun SandboxedEpubPreview(
         return
     }
 
-    val virtualUrl = "https://appassets.androidplatform.net/workspace/$previewTarget?rev=$previewRevision"
+    val virtualUrl = WorkspaceWebViewHelper.buildVirtualUrl(previewTarget, previewRevision)
 
-    AndroidView(
-        modifier = modifier.fillMaxSize(),
-        factory = { ctx ->
-            val assetLoader = WebViewAssetLoader.Builder()
-                .addPathHandler(
-                    "/workspace/",
-                    WebViewAssetLoader.InternalStoragePathHandler(ctx, workspaceDir)
-                )
-                .build()
-
-            WebView(ctx).apply {
-                // Strict security sandbox: disable JS and raw file:// access
-                settings.javaScriptEnabled = false
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                @Suppress("DEPRECATION")
-                settings.allowFileAccessFromFileURLs = false
-                @Suppress("DEPRECATION")
-                settings.allowUniversalAccessFromFileURLs = false
-                settings.builtInZoomControls = true
-                settings.displayZoomControls = false
-
-                webViewClient = object : WebViewClient() {
-                    override fun shouldInterceptRequest(
-                        view: WebView,
-                        request: WebResourceRequest
-                    ): WebResourceResponse? {
-                        val uri = request.url
-                        val cleanUri = Uri.Builder()
-                            .scheme(uri.scheme)
-                            .authority(uri.authority)
-                            .path(uri.path)
-                            .build()
-                        return assetLoader.shouldInterceptRequest(cleanUri)
-                    }
-
-                    override fun shouldOverrideUrlLoading(
-                        view: WebView?,
-                        request: WebResourceRequest?
-                    ): Boolean {
-                        val host = request?.url?.host
-                        return host != "appassets.androidplatform.net"
-                    }
+    key(workspacePath) {
+        AndroidView(
+            modifier = modifier.fillMaxSize(),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    WorkspaceWebViewHelper.configureAndAttachClient(
+                        webView = this,
+                        workspaceDir = workspaceDir,
+                        injectedCssProvider = {
+                            "img, svg { max-width: 100%; height: auto; } body { padding: 14px; line-height: 1.55; }"
+                        }
+                    )
+                    tag = virtualUrl
+                    loadUrl(virtualUrl)
                 }
-                loadUrl(virtualUrl)
+            },
+            update = { webView ->
+                if (webView.tag != virtualUrl) {
+                    webView.tag = virtualUrl
+                    webView.loadUrl(virtualUrl)
+                }
             }
-        },
-        update = { webView ->
-            if (webView.tag != virtualUrl) {
-                webView.tag = virtualUrl
-                webView.loadUrl(virtualUrl)
-            }
-        }
-    )
+        )
+    }
 }
 
 @Composable
 fun ArchiveFileTreePanel(
     files: List<EpubArchiveFile>,
+    opfRelativePath: String,
     activeFileRel: String?,
     dirtyFiles: Set<String>,
     onSelectFile: (EpubArchiveFile) -> Unit,
     onImportAssets: () -> Unit,
     onSetAsCover: (EpubArchiveFile) -> Unit,
+    onRevokeCover: () -> Unit,
     onSetAsToc: (EpubArchiveFile) -> Unit,
+    onRevokeToc: (EpubArchiveFile) -> Unit,
+    onDeleteFile: (EpubArchiveFile) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val grouped = remember(files) { files.groupBy { it.group } }
@@ -394,11 +388,15 @@ fun ArchiveFileTreePanel(
                     items(list, key = { it.relativePath }) { file ->
                         ArchiveFileRow(
                             file = file,
+                            isOpfPackage = file.relativePath.equals(opfRelativePath, ignoreCase = true),
                             isSelected = file.relativePath == activeFileRel,
                             isDirty = file.relativePath in dirtyFiles,
                             onSelect = { onSelectFile(file) },
                             onSetAsCover = { onSetAsCover(file) },
-                            onSetAsToc = { onSetAsToc(file) }
+                            onRevokeCover = onRevokeCover,
+                            onSetAsToc = { onSetAsToc(file) },
+                            onRevokeToc = { onRevokeToc(file) },
+                            onDelete = { onDeleteFile(file) }
                         )
                     }
                 }
@@ -410,17 +408,22 @@ fun ArchiveFileTreePanel(
 @Composable
 private fun ArchiveFileRow(
     file: EpubArchiveFile,
+    isOpfPackage: Boolean,
     isSelected: Boolean,
     isDirty: Boolean,
     onSelect: () -> Unit,
     onSetAsCover: () -> Unit,
-    onSetAsToc: () -> Unit
+    onRevokeCover: () -> Unit,
+    onSetAsToc: () -> Unit,
+    onRevokeToc: () -> Unit,
+    onDelete: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val canSetCover = file.group == EpubFileGroup.IMAGES
     val canSetToc = file.relativePath.endsWith(".xhtml", true) ||
         file.relativePath.endsWith(".html", true) ||
         file.relativePath.endsWith(".ncx", true)
+    val canDelete = !isOpfPackage
 
     val icon = when (file.group) {
         EpubFileGroup.TEXT -> Icons.Default.Description
@@ -451,18 +454,16 @@ private fun ArchiveFileRow(
         )
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = if (isDirty) "${file.displayName} •" else file.displayName,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = if (isSelected || isDirty) FontWeight.SemiBold else FontWeight.Normal,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
+            Text(
+                text = if (isDirty) "${file.displayName} •" else file.displayName,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (isSelected || isDirty) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
-                    text = "${(file.sizeBytes / 1024.0).let { if (it < 1) "${file.sizeBytes} B" else "%.1f KB".format(it) }}",
+                    text = (file.sizeBytes / 1024.0).let { if (it < 1) "${file.sizeBytes} B" else "%.1f KB".format(it) },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -474,27 +475,64 @@ private fun ArchiveFileRow(
                 }
             }
         }
-        if (canSetCover || canSetToc) {
+        if (canSetCover || canSetToc || canDelete) {
             Box {
                 IconButton(onClick = { menuExpanded = true }) {
                     Icon(Icons.Default.MoreVert, contentDescription = "File context actions", modifier = Modifier.size(18.dp))
                 }
                 DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                     if (canSetCover) {
-                        DropdownMenuItem(
-                            text = { Text("Set as Cover (EPUB 2 & 3)") },
-                            onClick = {
-                                menuExpanded = false
-                                onSetAsCover()
-                            }
-                        )
+                        if (file.isCoverImage) {
+                            DropdownMenuItem(
+                                text = { Text("Revoke Cover Role") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRevokeCover()
+                                }
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("Set as Cover (EPUB 2 & 3)") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onSetAsCover()
+                                }
+                            )
+                        }
                     }
                     if (canSetToc) {
+                        if (file.isActiveToc) {
+                            DropdownMenuItem(
+                                text = { Text("Revoke Table of Contents Role") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRevokeToc()
+                                }
+                            )
+                        } else {
+                            DropdownMenuItem(
+                                text = { Text("Set as Table of Contents") },
+                                onClick = {
+                                    menuExpanded = false
+                                    onSetAsToc()
+                                }
+                            )
+                        }
+                    }
+                    if (canDelete) {
                         DropdownMenuItem(
-                            text = { Text("Set as Table of Contents") },
+                            text = { Text("Delete File from EPUB", color = MaterialTheme.colorScheme.error) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
                             onClick = {
                                 menuExpanded = false
-                                onSetAsToc()
+                                onDelete()
                             }
                         )
                     }
@@ -639,6 +677,7 @@ fun CalibreFindReplaceBar(
 @Composable
 fun CheckBookDiagnosticsPane(
     diagnostics: List<BookDiagnostic>,
+    isBusy: Boolean = false,
     onRunCheck: () -> Unit,
     onJumpToDiagnostic: (BookDiagnostic) -> Unit,
     onApplyQuickFix: (BookDiagnostic) -> Unit,
@@ -650,14 +689,24 @@ fun CheckBookDiagnosticsPane(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        if (isBusy) {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Check Book Diagnostics (${diagnostics.size})", style = MaterialTheme.typography.titleMedium)
+            Text(
+                text = "Check Book (${diagnostics.size})",
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
             Button(
                 onClick = onRunCheck,
+                enabled = !isBusy,
                 modifier = Modifier.testTag("run_check_book_button")
             ) {
                 Icon(Icons.Default.Build, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -734,7 +783,10 @@ fun CheckBookDiagnosticsPane(
                             Text(diag.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (diag.quickFixKind != QuickFixKind.NONE) {
                                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                    TextButton(onClick = { onApplyQuickFix(diag) }) {
+                                    TextButton(
+                                        onClick = { onApplyQuickFix(diag) },
+                                        enabled = !isBusy
+                                    ) {
                                         Text("Apply Quick Fix")
                                     }
                                 }
