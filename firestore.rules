@@ -1,0 +1,185 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isValidBookRecord(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.userId == request.auth.uid &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 300 &&
+             data.authors is list && data.authors.size() <= 20 &&
+             (data.authors.size() == 0 || (data.authors[0] is string && data.authors[0].size() <= 150)) &&
+             data.tags is list && data.tags.size() <= 30 &&
+             (data.tags.size() == 0 || (data.tags[0] is string && data.tags[0].size() <= 60)) &&
+             data.rating is int && data.rating >= 0 && data.rating <= 5 &&
+             data.format is string && data.format.size() >= 1 && data.format.size() <= 20 &&
+             data.wordCount is int && data.wordCount >= 0 &&
+             data.chapterCount is int && data.chapterCount >= 0 &&
+             data.readingProgress is number && data.readingProgress >= 0 && data.readingProgress <= 1 &&
+             isOptionalString(data, 'series', 200) &&
+             (!('seriesIndex' in data) || data.seriesIndex == null || (data.seriesIndex is number && data.seriesIndex >= 0)) &&
+             isOptionalString(data, 'isbn', 40) &&
+             isOptionalString(data, 'publisher', 200) &&
+             isOptionalString(data, 'language', 20) &&
+             isOptionalString(data, 'description', 5000) &&
+             isOptionalString(data, 'shelf', 80) &&
+             isOptionalString(data, 'coverUrl', 1000) &&
+             isOptionalString(data, 'localFileHash', 128) &&
+             isOptionalString(data, 'lastEditedSummary', 300) &&
+             isOptionalString(data, 'opdsSourceUrl', 1000) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidPluginConfig(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.userId == request.auth.uid &&
+             data.pluginKey is string && data.pluginKey.size() >= 1 && data.pluginKey.size() <= 80 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+             data.category is string && data.category in ['METADATA', 'EDITOR_POLISH', 'MAINTENANCE', 'OPDS'] &&
+             data.enabled is bool &&
+             data.customRecipe is bool &&
+             data.description is string && data.description.size() <= 600 &&
+             isOptionalString(data, 'recipeJson', 20000) &&
+             (!('settings' in data) || data.settings == null || data.settings is map) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidOpdsConnection(data, userId) {
+      return data.userId is string &&
+             data.userId == userId &&
+             data.userId == request.auth.uid &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+             data.serverUrl is string && data.serverUrl.size() >= 1 && data.serverUrl.size() <= 1000 &&
+             data.requiresAuth is bool &&
+             data.bookCountHint is int && data.bookCountHint >= 0 &&
+             (!('lastSyncedAt' in data) || data.lastSyncedAt == null || (data.lastSyncedAt is timestamp && data.lastSyncedAt <= request.time)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    match /users/{userId}/books/{bookId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(bookId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(bookId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'title', 'authors', 'tags', 'rating', 'format',
+                         'wordCount', 'chapterCount', 'readingProgress', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'title', 'authors', 'series', 'seriesIndex', 'isbn',
+                         'publisher', 'language', 'description', 'tags', 'shelf', 'rating',
+                         'format', 'coverUrl', 'localFileHash', 'wordCount', 'chapterCount',
+                         'readingProgress', 'lastEditedSummary', 'opdsSourceUrl', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidBookRecord(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(bookId) &&
+                       isValidBookRecord(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'title', 'authors', 'series', 'seriesIndex', 'isbn',
+                         'publisher', 'language', 'description', 'tags', 'shelf', 'rating',
+                         'format', 'coverUrl', 'localFileHash', 'wordCount', 'chapterCount',
+                         'readingProgress', 'lastEditedSummary', 'opdsSourceUrl', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(bookId);
+    }
+
+    match /users/{userId}/plugins/{pluginId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(pluginId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(pluginId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'pluginKey', 'name', 'category', 'enabled',
+                         'customRecipe', 'description', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'pluginKey', 'name', 'category', 'enabled',
+                         'customRecipe', 'description', 'recipeJson', 'settings', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidPluginConfig(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(pluginId) &&
+                       isValidPluginConfig(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().pluginKey == existing().pluginKey &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'name', 'category', 'enabled', 'customRecipe', 'description',
+                         'recipeJson', 'settings', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(pluginId);
+    }
+
+    match /users/{userId}/opdsConnections/{connectionId} {
+      allow list: if isOwner(userId);
+      allow get: if isOwner(userId) && isValidId(connectionId);
+
+      allow create: if isOwner(userId) &&
+                       isValidId(connectionId) &&
+                       incoming().keys().hasAll([
+                         'userId', 'name', 'serverUrl', 'requiresAuth',
+                         'bookCountHint', 'createdAt', 'updatedAt'
+                       ]) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'name', 'serverUrl', 'requiresAuth',
+                         'bookCountHint', 'lastSyncedAt', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidOpdsConnection(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(connectionId) &&
+                       isValidOpdsConnection(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'name', 'serverUrl', 'requiresAuth', 'bookCountHint',
+                         'lastSyncedAt', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(connectionId);
+    }
+  }
+}

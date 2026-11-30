@@ -1,0 +1,113 @@
+{
+  "entities": {
+    "BookRecord": {
+      "title": "BookRecord",
+      "description": "Synchronized e-book catalog metadata record owned by a single signed-in user.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "title": { "type": "string", "description": "Book title (1..300 chars)." },
+        "authors": { "type": "array", "description": "List of author names (max 20)." },
+        "series": { "type": "string", "description": "Optional series name (<=200 chars)." },
+        "seriesIndex": { "type": "number", "description": "Optional numeric index in series (>=0)." },
+        "isbn": { "type": "string", "description": "Optional ISBN-10 or ISBN-13 (<=40 chars)." },
+        "publisher": { "type": "string", "description": "Optional publisher name (<=200 chars)." },
+        "language": { "type": "string", "description": "Optional ISO language code (<=20 chars)." },
+        "description": { "type": "string", "description": "Optional book synopsis (<=5000 chars)." },
+        "tags": { "type": "array", "description": "Bounded list of user tags (max 30)." },
+        "shelf": { "type": "string", "description": "Optional virtual library or shelf label (<=80 chars)." },
+        "rating": { "type": "integer", "description": "User rating from 0 to 5." },
+        "format": { "type": "string", "description": "Primary book format, e.g., EPUB (1..20 chars)." },
+        "coverUrl": { "type": "string", "description": "Optional remote cover URL (<=1000 chars)." },
+        "localFileHash": { "type": "string", "description": "Optional SHA-256 fingerprint of local EPUB (<=128 chars)." },
+        "wordCount": { "type": "integer", "description": "Estimated word count (>=0)." },
+        "chapterCount": { "type": "integer", "description": "Spine chapter count (>=0)." },
+        "readingProgress": { "type": "number", "description": "Reading progress 0.0 to 1.0." },
+        "lastEditedSummary": { "type": "string", "description": "Optional summary of latest editor/plugin action (<=300 chars)." },
+        "opdsSourceUrl": { "type": "string", "description": "Optional OPDS acquisition URL for re-downloading (<=1000 chars)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "userId",
+        "title",
+        "authors",
+        "tags",
+        "rating",
+        "format",
+        "wordCount",
+        "chapterCount",
+        "readingProgress",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PluginConfig": {
+      "title": "PluginConfig",
+      "description": "Synchronized built-in or user-authored declarative JSON plugin configuration.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "pluginKey": { "type": "string", "description": "Stable unique plugin identifier (1..80 chars)." },
+        "name": { "type": "string", "description": "Display name (1..120 chars)." },
+        "category": { "type": "string", "enum": ["METADATA", "EDITOR_POLISH", "MAINTENANCE", "OPDS"], "description": "Plugin category." },
+        "enabled": { "type": "boolean", "description": "Whether plugin is enabled." },
+        "customRecipe": { "type": "boolean", "description": "True for user-authored JSON automation plugins." },
+        "description": { "type": "string", "description": "Short plugin description (<=600 chars)." },
+        "recipeJson": { "type": "string", "description": "Optional declarative JSON automation recipe (<=20000 chars)." },
+        "settings": { "type": "object", "description": "Optional plugin key-value configuration map." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "userId",
+        "pluginKey",
+        "name",
+        "category",
+        "enabled",
+        "customRecipe",
+        "description",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "OpdsConnection": {
+      "title": "OpdsConnection",
+      "description": "Synchronized OPDS / Calibre Content Server bookmark (credentials never stored in Firestore).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "name": { "type": "string", "description": "Friendly server name (1..120 chars)." },
+        "serverUrl": { "type": "string", "description": "OPDS Atom/JSON feed URL (1..1000 chars)." },
+        "requiresAuth": { "type": "boolean", "description": "Indicator that credentials are stored locally in EncryptedSharedPreferences." },
+        "bookCountHint": { "type": "integer", "description": "Last seen feed entry count (>=0)." },
+        "lastSyncedAt": { "type": "string", "format": "date-time", "description": "Optional last feed sync server timestamp." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()." }
+      },
+      "required": [
+        "userId",
+        "name",
+        "serverUrl",
+        "requiresAuth",
+        "bookCountHint",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/books/{bookId}": {
+      "schema": { "$ref": "#/entities/BookRecord" },
+      "description": "Per-user synchronized e-book library catalog records."
+    },
+    "/users/{userId}/plugins/{pluginId}": {
+      "schema": { "$ref": "#/entities/PluginConfig" },
+      "description": "Per-user synchronized built-in plugin toggles and custom JSON automation recipes."
+    },
+    "/users/{userId}/opdsConnections/{connectionId}": {
+      "schema": { "$ref": "#/entities/OpdsConnection" },
+      "description": "Per-user synchronized OPDS and Calibre Content Server URL bookmarks (no secrets)."
+    }
+  }
+}
