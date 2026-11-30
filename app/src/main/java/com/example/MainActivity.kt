@@ -72,23 +72,25 @@ import com.google.firebase.auth.auth
 const val ROUTE_MAIN_SHELL = "main_shell"
 const val ROUTE_EDITOR_STUDIO = "editor_studio/{bookId}"
 
-class FolioAppContainer(context: Context) {
+class FolioAppContainer private constructor(context: Context) {
     private val appContext = context.applicationContext
-    val epubEngine = EpubEngine(appContext)
-    val editorService = EpubEditorService(appContext, epubEngine)
-    val credentialStore = OpdsCredentialStore(appContext)
-    val metadataService = MetadataNetworkService(credentialStore)
-    val pluginEngine = PluginEngine(epubEngine, editorService, metadataService)
-    val cloudSync = CloudSyncRepository(appContext)
-    val repository = FolioRepository(
-        context = appContext,
-        epubEngine = epubEngine,
-        editorService = editorService,
-        credentialStore = credentialStore,
-        metadataService = metadataService,
-        pluginEngine = pluginEngine,
-        cloudSync = cloudSync
-    )
+    val epubEngine: EpubEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { EpubEngine(appContext) }
+    val editorService: EpubEditorService by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { EpubEditorService(appContext, epubEngine) }
+    val credentialStore: OpdsCredentialStore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { OpdsCredentialStore(appContext) }
+    val metadataService: MetadataNetworkService by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { MetadataNetworkService(credentialStore) }
+    val pluginEngine: PluginEngine by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { PluginEngine(epubEngine, editorService, metadataService) }
+    val cloudSync: CloudSyncRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { CloudSyncRepository(appContext) }
+    val repository: FolioRepository by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        FolioRepository(
+            context = appContext,
+            epubEngine = epubEngine,
+            editorService = editorService,
+            credentialStore = credentialStore,
+            metadataService = metadataService,
+            pluginEngine = pluginEngine,
+            cloudSync = cloudSync
+        )
+    }
 
     fun createViewModelFactory(): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
@@ -101,13 +103,24 @@ class FolioAppContainer(context: Context) {
             }
         }
     }
+
+    companion object {
+        @Volatile
+        private var INSTANCE: FolioAppContainer? = null
+
+        fun getInstance(context: Context): FolioAppContainer {
+            return INSTANCE ?: synchronized(this) {
+                INSTANCE ?: FolioAppContainer(context.applicationContext).also { INSTANCE = it }
+            }
+        }
+    }
 }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val container = FolioAppContainer(applicationContext)
+        val container = FolioAppContainer.getInstance(applicationContext)
         setContent {
             FolioStudioTheme {
                 FolioStudioRoot(container = container)
@@ -125,39 +138,23 @@ private data class MainTabDestination(
 
 @Composable
 private fun FolioStudioRoot(container: FolioAppContainer) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
     val navController = rememberNavController()
     val vmFactory = remember(container) { container.createViewModelFactory() }
 
-    var currentUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+    var currentUser by remember { mutableStateOf<com.google.firebase.auth.FirebaseUser?>(null) }
 
     // Keep repository's optional Firestore stream strictly gated on FirebaseAuth state
+    // (FirebaseAuth persists previously signed-in sessions without blocking cold start with CredentialManager IPC)
     DisposableEffect(Unit) {
-        val listener = FirebaseAuth.AuthStateListener { auth ->
-            currentUser = auth.currentUser
-            container.repository.setSignedInUid(auth.currentUser?.uid)
+        val auth = Firebase.auth
+        currentUser = auth.currentUser
+        container.repository.setSignedInUid(auth.currentUser?.uid)
+        val listener = FirebaseAuth.AuthStateListener { firebaseAuth ->
+            currentUser = firebaseAuth.currentUser
+            container.repository.setSignedInUid(firebaseAuth.currentUser?.uid)
         }
-        Firebase.auth.addAuthStateListener(listener)
-        onDispose { Firebase.auth.removeAuthStateListener(listener) }
-    }
-
-    // Attempt silent Google sign-in on startup if previously authorized; never blocks local mode
-    LaunchedEffect(Unit) {
-        AuthHelper.attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = {
-                currentUser = Firebase.auth.currentUser
-                container.repository.setSignedInUid(Firebase.auth.currentUser?.uid)
-            },
-            onUnauthenticated = {
-                // Local-first mode works seamlessly without sign-in
-                container.repository.setSignedInUid(null)
-            },
-            scope = scope
-        )
+        auth.addAuthStateListener(listener)
+        onDispose { auth.removeAuthStateListener(listener) }
     }
 
     val libraryViewModel: LibraryViewModel = viewModel(factory = vmFactory)

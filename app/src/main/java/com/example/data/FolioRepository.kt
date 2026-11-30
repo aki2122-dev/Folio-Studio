@@ -23,6 +23,7 @@ import com.example.engine.epub.EpubEngine
 import com.example.engine.plugin.PluginEngine
 import com.example.engine.plugin.PluginExecutionOutcome
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,7 +33,9 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.util.UUID
@@ -53,12 +56,13 @@ class FolioRepository(
     val pluginEngine: PluginEngine,
     val cloudSync: CloudSyncRepository
 ) {
-    private val db = FolioDatabase.getInstance(context)
-    private val bookDao = db.bookDao()
-    private val pluginDao = db.pluginDao()
-    private val opdsDao = db.opdsDao()
+    private val appContext = context.applicationContext
+    private val db by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { FolioDatabase.getInstance(appContext) }
+    private val bookDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.bookDao() }
+    private val pluginDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.pluginDao() }
+    private val opdsDao by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { db.opdsDao() }
 
-    private val _signedInUid = MutableStateFlow<String?>(cloudSync.currentUserIdOrNull())
+    private val _signedInUid = MutableStateFlow<String?>(null)
     val signedInUid: StateFlow<String?> = _signedInUid.asStateFlow()
 
     private val _syncError = MutableStateFlow<String?>(null)
@@ -69,13 +73,12 @@ class FolioRepository(
         if (uid == null) _syncError.value = null
     }
 
-    suspend fun ensureDefaultsSeeded() {
+    suspend fun ensureDefaultsSeeded() = withContext(Dispatchers.IO) {
         val existingPlugins = pluginDao.getAllPluginsOnce()
         if (existingPlugins.isEmpty()) {
             val defaults = pluginEngine.defaultBuiltInPlugins().map { it.toLocalEntity() }
             pluginDao.upsertAll(defaults)
         }
-        val existingOpds = opdsDao.observeAllConnections()
         // Seed Standard Ebooks public OPDS bookmark on first run if empty
         if (opdsDao.getById("opds_standard_ebooks") == null &&
             bookDao.getAllBooksOnce().isEmpty()
@@ -90,8 +93,6 @@ class FolioRepository(
                 )
             )
         }
-        @Suppress("UNUSED_VARIABLE")
-        val unused = existingOpds
     }
 
     val booksFlow: Flow<List<BookItem>> = _signedInUid.flatMapLatest { uid ->
@@ -107,7 +108,7 @@ class FolioRepository(
         combine(bookDao.observeAllBooks(), cloudFlow) { localList, cloudList ->
             mergeBooks(localList, cloudList)
         }
-    }
+    }.flowOn(Dispatchers.IO)
 
     val pluginsFlow: Flow<List<PluginItem>> = _signedInUid.flatMapLatest { uid ->
         val cloudFlow: Flow<List<CloudPluginConfig>> = if (uid.isNullOrBlank()) {
@@ -121,7 +122,7 @@ class FolioRepository(
         combine(pluginDao.observeAllPlugins(), cloudFlow) { localList, cloudList ->
             mergePlugins(localList, cloudList)
         }
-    }
+    }.flowOn(Dispatchers.IO)
 
     val opdsConnectionsFlow: Flow<List<OpdsConnectionItem>> = _signedInUid.flatMapLatest { uid ->
         val cloudFlow: Flow<List<CloudOpdsConnection>> = if (uid.isNullOrBlank()) {
@@ -135,7 +136,7 @@ class FolioRepository(
         combine(opdsDao.observeAllConnections(), cloudFlow) { localList, cloudList ->
             mergeOpds(localList, cloudList)
         }
-    }
+    }.flowOn(Dispatchers.IO)
 
     private fun mergeBooks(
         localList: List<LocalBookEntity>,
@@ -555,7 +556,7 @@ class FolioRepository(
         connection: OpdsConnectionItem,
         username: String? = null,
         password: String? = null
-    ) {
+    ) = withContext(Dispatchers.IO) {
         if (!username.isNullOrBlank() || !password.isNullOrBlank()) {
             credentialStore.saveCredentials(connection.id, username.orEmpty(), password.orEmpty())
         } else if (!connection.requiresAuth) {
@@ -580,7 +581,7 @@ class FolioRepository(
         }
     }
 
-    suspend fun deleteOpdsConnection(connectionId: String) {
+    suspend fun deleteOpdsConnection(connectionId: String) = withContext(Dispatchers.IO) {
         credentialStore.clearCredentials(connectionId)
         opdsDao.deleteById(connectionId)
         if (_signedInUid.value != null) {

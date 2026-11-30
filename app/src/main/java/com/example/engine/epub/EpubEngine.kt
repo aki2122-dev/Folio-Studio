@@ -70,7 +70,8 @@ class EpubEngine(private val context: Context) {
     fun getWorkspaceDir(bookId: String): File = File(workspacesDir, bookId)
     fun getSnapshotFile(bookId: String): File = File(snapshotsDir, "$bookId.epub.bak")
 
-    fun hasRollbackSnapshot(bookId: String): Boolean = getSnapshotFile(bookId).exists()
+    fun hasRollbackSnapshot(bookId: String): Boolean =
+        File(File(context.filesDir, "snapshots"), "$bookId.epub.bak").exists()
 
     suspend fun createRollbackSnapshot(bookId: String): Boolean = withContext(Dispatchers.IO) {
         val src = getBookFile(bookId)

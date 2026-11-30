@@ -23,7 +23,11 @@ data class OpdsCredentials(
  */
 class OpdsCredentialStore(context: Context) {
 
-    private val prefs: SharedPreferences = createEncryptedPrefs(context.applicationContext)
+    private val appContext = context.applicationContext
+
+    private val prefs: SharedPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        createEncryptedPrefs(appContext)
+    }
 
     private fun createEncryptedPrefs(appContext: Context): SharedPreferences {
         return try {

@@ -29,15 +29,19 @@ import kotlinx.coroutines.tasks.await
  * enforces owner isolation under /users/{uid}/..., omits null fields via filterValues,
  * never stores "id" in written maps, and NEVER accesses Firestore when unauthenticated.
  */
-class CloudSyncRepository(private val db: FirebaseFirestore) {
+class CloudSyncRepository(dbProvider: () -> FirebaseFirestore) {
 
-    constructor(context: Context) : this(
+    constructor(db: FirebaseFirestore) : this({ db })
+
+    constructor(context: Context) : this({
+        val appContext = context.applicationContext
         FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
+            appContext.getString(R.string.firestore_database_id)
         )
-    )
+    })
 
-    private val auth = Firebase.auth
+    private val db: FirebaseFirestore by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { dbProvider() }
+    private val auth by lazy(LazyThreadSafetyMode.SYNCHRONIZED) { Firebase.auth }
 
     fun currentUserIdOrNull(): String? = auth.currentUser?.uid?.takeIf { it.isNotBlank() }
 
